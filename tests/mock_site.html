@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>继续教育在线学习平台（模拟）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Microsoft YaHei", sans-serif; background: #f4f6f9; color: #1f2937; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 28px; background: #1e3a8a; color: #fff; }
+  header h1 { font-size: 20px; margin: 0; }
+  #checkinBtn { padding: 8px 18px; border: 0; border-radius: 6px; background: #f59e0b; color: #111; font-weight: 700; cursor: pointer; font-size: 14px; }
+  #checkinBtn:disabled { background: #9ca3af; cursor: default; }
+  #checkinState { margin-left: 12px; font-size: 14px; color: #fde68a; }
+  main { display: flex; gap: 22px; padding: 22px 28px; max-width: 1280px; margin: 0 auto; }
+  aside { width: 320px; flex: none; background: #fff; border-radius: 10px; padding: 16px; box-shadow: 0 2px 10px rgba(0,0,0,.06); height: fit-content; }
+  aside h3 { margin: 0 0 12px; font-size: 16px; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  .task-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 11px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 6px; border: 1px solid #e5e7eb; font-size: 14px; }
+  .task-item:hover { background: #eff6ff; border-color: #93c5fd; }
+  .task-item.active { background: #dbeafe; border-color: #3b82f6; }
+  .task-item .status { flex: none; font-size: 12px; color: #b45309; }
+  .task-item.done .status { color: #15803d; }
+  section#stage { flex: 1; background: #fff; border-radius: 10px; padding: 24px 28px; min-height: 520px; box-shadow: 0 2px 10px rgba(0,0,0,.06); }
+  section#stage h2 { margin-top: 0; font-size: 19px; }
+  video { width: 640px; max-width: 100%; height: 360px; background: #111827; border-radius: 8px; display: block; }
+  .hint { margin-top: 12px; color: #6b7280; font-size: 13px; }
+  article.article-content { line-height: 1.9; font-size: 15px; max-width: 860px; }
+  article.article-content p { margin: 0 0 16px; }
+  .question-block { border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+  .q-title { font-weight: 700; margin-bottom: 10px; }
+  .opt { display: block; padding: 6px 4px; cursor: pointer; }
+  #submitQuiz { padding: 10px 26px; background: #2563eb; color: #fff; border: 0; border-radius: 6px; font-size: 15px; cursor: pointer; }
+  #quizResult { margin-top: 16px; font-weight: 700; color: #15803d; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 99; }
+  .modal-box { background: #fff; border-radius: 10px; padding: 24px 28px; width: 320px; text-align: center; }
+  .modal-box button { padding: 8px 20px; border-radius: 6px; border: 0; cursor: pointer; margin: 8px 6px 0; }
+  #confirmSubmit { background: #2563eb; color: #fff; }
+  footer { text-align: center; padding: 18px; color: #6b7280; font-size: 13px; }
+  .finish-banner { margin: 12px auto 0; max-width: 600px; padding: 16px; background: #dcfce7; color: #166534; border-radius: 10px; font-size: 17px; font-weight: 700; }
+</style>
+</head>
+<body>
+<header>
+  <h1>继续教育在线学习平台（模拟）</h1>
+  <div>
+    <button id="checkinBtn">每日签到</button>
+    <span id="checkinState"></span>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <h3>学习任务</h3>
+    <ul id="taskList"></ul>
+  </aside>
+  <section id="stage"></section>
+</main>
+<footer id="footer"></footer>
+
+<script>
+const DURATION = 8; // 每个视频 8 秒
+
+const state = {
+  checkin: false,
+  current: null,
+  quizSubmitted: false,
+  readingBottom: false,
+  tasks: [
+    { id: 'v1', type: 'video', title: '课程一：教育政策解读', status: '未学完', duration: DURATION },
+    { id: 'v2', type: 'video', title: '课程二：课堂教学方法', status: '未学完', duration: DURATION },
+    { id: 'r1', type: 'reading', title: '文章：新时代教师专业发展', status: '未学完' },
+    { id: 'q1', type: 'quiz', title: '章节测验（2题）', status: '未学完' },
+  ],
+};
+
+function logEvent(name, data) {
+  const q = new URLSearchParams(Object.assign({ event: name }, data || {}));
+  fetch('/api/event?' + q.toString()).catch(() => {});
+}
+
+function findTask(id) { return state.tasks.find(t => t.id === id); }
+
+function allDone() { return state.tasks.every(t => t.status === '已完成'); }
+
+function renderTasks() {
+  const ul = document.getElementById('taskList');
+  ul.innerHTML = '';
+  for (const t of state.tasks) {
+    const li = document.createElement('li');
+    li.className = 'task-item' + (t.status === '已完成' ? ' done' : '') + (state.current === t.id ? ' active' : '');
+    li.setAttribute('data-id', t.id);
+    const name = document.createElement('span');
+    name.className = 't';
+    name.textContent = t.title;
+    const st = document.createElement('span');
+    st.className = 'status';
+    st.textContent = t.status;
+    li.appendChild(name);
+    li.appendChild(st);
+    li.onclick = () => openTask(t.id);
+    ul.appendChild(li);
+  }
+}
+
+function markTaskDone(id) {
+  const t = findTask(id);
+  if (t && t.status !== '已完成') {
+    t.status = '已完成';
+    renderTasks();
+    logEvent('task_done', { id: id, type: t.type });
+  }
+  renderFooter();
+}
+
+function renderFooter() {
+  const f = document.getElementById('footer');
+  if (allDone()) {
+    f.innerHTML = '<div class="finish-banner">恭喜您，已完成本课程学习</div>';
+    document.title = '继续教育在线学习平台（模拟）';
+    if (!window.__allDoneLogged) { window.__allDoneLogged = true; logEvent('all_done', {}); }
+  } else {
+    f.innerHTML = '模拟学习平台 · 点击左侧任务开始学习';
+  }
+}
+
+let cleanupVideo = null;
+
+function openTask(id) {
+  if (cleanupVideo) { cleanupVideo(); cleanupVideo = null; }
+  state.current = id;
+  renderTasks();
+  const t = findTask(id);
+  const stage = document.getElementById('stage');
+  if (t.type === 'video') renderVideo(t, stage);
+  else if (t.type === 'reading') renderReading(t, stage);
+  else if (t.type === 'quiz') renderQuiz(t, stage);
+}
+
+/* ---------------- 视频任务 ---------------- */
+function renderVideo(t, stage) {
+  stage.innerHTML = `
+    <h2>${t.title}</h2>
+    <video id="video" width="640" height="360"></video>
+    <div class="hint" id="videoHint">${t.status === '已完成' ? '本节视频已学完' : '请点击播放按钮学习本节课程（模拟视频，时长 ' + t.duration + ' 秒）'}</div>
+  `;
+  const v = document.getElementById('video');
+  const hint = document.getElementById('videoHint');
+  let _t = 0, _paused = true, _rate = 1, _ended = false, _muted = true, _timer = null;
+  Object.defineProperty(v, 'duration', { get: () => t.duration, configurable: true });
+  Object.defineProperty(v, 'currentTime', { get: () => _t, set: x => { _t = x; }, configurable: true });
+  Object.defineProperty(v, 'paused', { get: () => _paused, configurable: true });
+  Object.defineProperty(v, 'ended', { get: () => _ended, configurable: true });
+  Object.defineProperty(v, 'playbackRate', { get: () => _rate, set: x => { _rate = Number(x) || 1; }, configurable: true });
+  Object.defineProperty(v, 'muted', { get: () => _muted, set: x => { _muted = !!x; }, configurable: true });
+  v.src = 'mock://video/' + t.id;
+  function tick() {
+    if (_paused) return;
+    _t += 0.2 * _rate;
+    if (_t >= t.duration) {
+      _t = t.duration; _ended = true; _paused = true;
+      if (_timer) { clearInterval(_timer); _timer = null; }
+      hint.textContent = '本节视频已学完';
+      markTaskDone(t.id);
+      logEvent('video_done', { id: t.id, rate: _rate });
+    }
+  }
+  v.play = () => { if (_ended) return Promise.resolve(); _paused = false; if (!_timer) _timer = setInterval(tick, 200); return Promise.resolve(); };
+  v.pause = () => { _paused = true; };
+  cleanupVideo = () => { if (_timer) { clearInterval(_timer); _timer = null; } };
+}
+
+/* ---------------- 阅读任务 ---------------- */
+function renderReading(t, stage) {
+  let html = `<h2>${t.title}</h2><article class="article-content" id="article">`;
+  for (let i = 1; i <= 36; i++) {
+    html += `<p>第 ${i} 段：教师继续教育是提升教师专业素养、更新教育理念、增强教学实践能力的重要途径。新时代的教师需要持续学习，把立德树人融入课堂教学的每一个环节，关注学生个体差异，不断反思与改进教学方法，做学生成长的引路人。</p>`;
+  }
+  html += `</article><div class="hint" id="readHint">${t.status === '已完成' ? '已完成阅读' : '请完整阅读文章'}</div>`;
+  stage.innerHTML = html;
+
+  const checkBottom = () => {
+    const doc = document.documentElement;
+    const nearBottom = window.scrollY + window.innerHeight >= doc.scrollHeight - 40;
+    if (nearBottom && state.current === t.id && !state.readingBottom) {
+      state.readingBottom = true;
+      document.getElementById('readHint').textContent = '已完成阅读';
+      markTaskDone(t.id);
+      logEvent('read_done', { id: t.id });
+    }
+  };
+  window.addEventListener('scroll', checkBottom);
+  checkBottom();
+}
+
+/* ---------------- 测验任务 ---------------- */
+function renderQuiz(t, stage) {
+  stage.innerHTML = `
+    <h2>${t.title}</h2>
+    <form id="quizForm" onsubmit="return false;">
+      <div class="question-block">
+        <div class="q-title">1. 继续教育的首要目标是提升教师的什么能力？</div>
+        <label class="opt"><input type="radio" name="q1" value="A"><span>A. 教学实践能力</span></label>
+        <label class="opt"><input type="radio" name="q1" value="B"><span>B. 记忆能力</span></label>
+        <label class="opt"><input type="radio" name="q1" value="C"><span>C. 考试能力</span></label>
+        <label class="opt"><input type="radio" name="q1" value="D"><span>D. 管理能力</span></label>
+      </div>
+      <div class="question-block">
+        <div class="q-title">2. 下列属于继续教育学习形式的有哪些？</div>
+        <label class="opt"><input type="checkbox" name="q2" value="A"><span>A. 在线课程学习</span></label>
+        <label class="opt"><input type="checkbox" name="q2" value="B"><span>B. 校本研修</span></label>
+        <label class="opt"><input type="checkbox" name="q2" value="C"><span>C. 集中培训</span></label>
+        <label class="opt"><input type="checkbox" name="q2" value="D"><span>D. 什么都不做</span></label>
+      </div>
+      <button type="button" id="submitQuiz">提交</button>
+      <div id="quizResult">${state.quizSubmitted ? '得分：100 分，已完成' : ''}</div>
+    </form>
+    <div id="modalHost"></div>
+  `;
+  if (state.quizSubmitted) {
+    document.querySelectorAll('#quizForm input').forEach(inp => { inp.checked = (inp.name === 'q1' ? inp.value === 'A' : ['A','B','C'].includes(inp.value)); });
+  }
+  document.getElementById('submitQuiz').onclick = () => {
+    if (state.quizSubmitted) return;
+    document.getElementById('modalHost').innerHTML = `
+      <div class="modal" role="dialog">
+        <div class="modal-box">
+          <p>确认提交试卷吗？</p>
+          <button id="confirmSubmit">确定</button>
+          <button id="cancelSubmit">取消</button>
+        </div>
+      </div>`;
+    document.getElementById('cancelSubmit').onclick = () => { document.getElementById('modalHost').innerHTML = ''; };
+    document.getElementById('confirmSubmit').onclick = () => {
+      document.getElementById('modalHost').innerHTML = '';
+      const q1 = (document.querySelector('input[name="q1"]:checked') || {}).value || '';
+      const q2 = Array.from(document.querySelectorAll('input[name="q2"]:checked')).map(x => x.value).sort().join('');
+      const score = (q1 === 'A' ? 50 : 0) + (q2 === 'ABC' ? 50 : 0);
+      state.quizSubmitted = true;
+      document.getElementById('quizResult').textContent = `得分：${score} 分，已完成`;
+      markTaskDone(t.id);
+      logEvent('quiz_submit', { score: score, q1: q1, q2: q2 });
+    };
+  };
+}
+
+/* ---------------- 每日签到 ---------------- */
+document.getElementById('checkinBtn').onclick = () => {
+  if (state.checkin) return;
+  state.checkin = true;
+  const btn = document.getElementById('checkinBtn');
+  btn.disabled = true;
+  btn.textContent = '今日已签到';
+  document.getElementById('checkinState').textContent = '已签到';
+  logEvent('checkin', {});
+};
+
+renderTasks();
+renderFooter();
+</script>
+</body>
+</html>
