@@ -925,8 +925,12 @@ class QlteacherSite:
         h = self._host(url)
         if not h:
             return False
-        if "passport.qlteacher.com" in h or "id.qlteacher.com" in h or "account.qlteacher.com" in h:
-            return True
+        if "qlteacher" in h:
+            labels = h.split(".")
+            if any(lbl in ("passport", "account", "sso", "login", "auth", "cas", "uc") for lbl in labels):
+                return True
+            if h.startswith("id."):
+                return True
         return "/login" in (url or "").lower() and "qlteacher" in h
 
     async def _goto(self, eng, page, url: str):
@@ -964,19 +968,48 @@ class QlteacherSite:
 
     # ---------------- 登录（手动） ----------------
     async def _ensure_login(self, eng, page) -> bool:
-        """打开课程页并等待用户手动登录；不自动填写账号密码/验证码。"""
+        """打开课程页并等待用户手动登录；不自动填写账号密码/验证码。
+
+        兼容登录后的两种跳转：
+        - 登录完成后被带到主站（如 www.qlteacher.com）而不是课程页：自动回到课程页再校验登录态；
+        - 登录在其它标签页完成：自动切换到已打开的目标课程页。
+        """
+        target_host = self._host(self.url)
         if self._is_login_host(page.url or ""):
             pass
-        elif not self._on_site(page.url or "") or "/project/" not in (page.url or ""):
+        elif self._host(page.url or "") != target_host or "/project/" not in (page.url or ""):
             await self._goto(eng, page, self.url)
 
         last_remind = 0.0
         waited = False
+        html_fail = 0
         while not self._stop(eng):
             if eng.pause_event.is_set():
                 await eng._wait_if_paused()
+            # 若用户在新标签页里登录并停在课程页，切到那个页面校验
+            try:
+                for p in eng._pages():
+                    if p is page:
+                        continue
+                    try:
+                        if p.is_closed():
+                            continue
+                        pu = p.url or ""
+                    except Exception:
+                        continue
+                    if self._host(pu) == target_host and "/project/" in pu:
+                        page = p
+                        try:
+                            eng._active_page = p
+                        except Exception:
+                            pass
+                        break
+            except Exception:
+                pass
+
             url = page.url or ""
             if self._is_login_host(url):
+                html_fail = 0
                 if not waited or time.time() - last_remind > 25:
                     waited = True
                     last_remind = time.time()
@@ -984,23 +1017,51 @@ class QlteacherSite:
                     self._log(eng, "warn", "需要登录：请在浏览器窗口中手动登录（扫码 / 验证码 / 账号密码均可），登录成功后程序自动继续")
                 await eng._sleep(2.0)
                 continue
-            if not self._on_site(url):
-                # 可能被重定向到其它页
-                await eng._sleep(2.0)
+
+            host = self._host(url)
+            if host != target_host or "/project/" not in url:
+                # 登录后可能被带到 www.qlteacher.com 等其它 qlteacher 页面：
+                # 回到课程页再判断（未登录会再跳转登录页，仍由上面的分支等待）。
+                if self._on_site(url):
+                    if not waited or time.time() - last_remind > 25:
+                        waited = True
+                        last_remind = time.time()
+                        eng._set_status("等待手动登录")
+                        self._log(eng, "warn", "需要登录：请在浏览器窗口中手动登录（扫码 / 验证码 / 账号密码均可），登录成功后程序自动继续")
+                    self._log(eng, "info", f"当前在 {short(url, 60)}，正在返回课程页校验登录态…")
+                    await self._goto(eng, page, self.url)
+                    await eng._sleep(0.8)
+                else:
+                    # 被带到其它站点：稍等后也回到课程页
+                    await self._goto(eng, page, self.url)
+                    await eng._sleep(1.0)
                 continue
-            # 在当前页调用课程清单接口判断登录态
+
+            # 已在目标课程页：调用课程清单接口判断登录态
             api_url = self.cfg["api_lessons"].format(project_id=quote(self.project_id, safe=""))
             j, err = await self._api_json(eng, page, "GET", api_url)
             if j is not None and self._api_code(j) == 200:
                 self._log(eng, "success", "登录状态有效（手动登录完成）")
                 eng._set_status("运行中")
                 return True
+            msg = (j or {}).get("msg") if isinstance(j, dict) else err
+            msg_s = str(msg or "")
+            if "<!doctype" in msg_s.lower() or "<html" in msg_s.lower():
+                html_fail += 1
+                # 页面地址已是课程页但接口仍返回 HTML：可能是登录后的旧页面状态，刷新一次再校验
+                if html_fail >= 3:
+                    html_fail = 0
+                    self._log(eng, "info", "课程页登录状态未刷新，重新加载课程页…")
+                    await self._goto(eng, page, self.url)
+                    await eng._sleep(1.0)
+                    continue
+            else:
+                html_fail = 0
             if not waited or time.time() - last_remind > 25:
                 waited = True
                 last_remind = time.time()
                 eng._set_status("等待手动登录")
-                msg = (j or {}).get("msg") if isinstance(j, dict) else err
-                self._log(eng, "warn", f"需要登录：请在浏览器窗口中手动登录，登录成功后程序自动继续（{short(str(msg or '未登录'), 40)}）")
+                self._log(eng, "warn", f"需要登录：请在浏览器窗口中手动登录，登录成功后程序自动继续（{short(msg_s or '未登录', 40)}）")
             await eng._sleep(2.0)
         return False
 
