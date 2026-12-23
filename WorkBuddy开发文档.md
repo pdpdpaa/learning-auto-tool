@@ -386,11 +386,12 @@
 
 ```python
 # 以 Edge 持久资料启动，老师手动登录一次后会话保留
+from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 with sync_playwright() as pw:
     ctx = pw.chromium.launch_persistent_context(
-        user_data_dir=r"C:\Users\你\Desktop\继续教育学习记录\browser_profile",
+        user_data_dir=str(Path.home() / "Desktop" / "继续教育学习记录" / "browser_profile"),
         channel="msedge", headless=False, no_viewport=True, locale="zh-CN",
         args=["--autoplay-policy=no-user-gesture-required", "--start-maximized"],
     )
