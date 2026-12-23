@@ -1,4 +1,4 @@
-"""继续教育自动学习工具 —— 统一桌面端 GUI（customtkinter，仅供学习交流，不得以营利为目的）
+"""继续教育自动学习工具 —— 统一桌面端 GUI（customtkinter，仅供学习交流）
 
 三个模块合在一个界面里，顶部「使用模块」下拉选择，不同模块调用不同引擎：
 - 公需课 / 专业课（ylxue 插件平台：昌邑 wfgyxx、坊子 fzqwdx 等）→ LearningEngine + YlxueSite（极速 / 正常模式）

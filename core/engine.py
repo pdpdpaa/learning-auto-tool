@@ -664,7 +664,7 @@ class LearningEngine:
         self.store.set_status("running")
         self._emit_stats()
         self._load_bank()
-        self.log("info", "程序已启动（仅供学习交流，不得以营利为目的）")
+        self.log("info", "程序已启动（仅供学习交流）")
         self.log("info", f"{APP_TITLE} v{__version__}｜目标网址：{self.url}")
         self.log("info", f"运行参数：浏览器={self.settings.get('browser', '自动选择')}，倍速={self.settings.get('playback_rate', 1.0)}×，"
                         f"静音={bool(self.settings.get('mute', True))}，自动测验={bool(self.settings.get('auto_quiz', True))}，"
