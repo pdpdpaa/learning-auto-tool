@@ -15,6 +15,7 @@
   states[{key,title,kind,cap,studied,raw_credit,recognized}]
 """
 import json
+import math
 import re
 import threading
 import time
@@ -28,23 +29,44 @@ SEC_PER_UNIT_MIN = 900.0
 SEC_PER_UNIT_MAX = 10800.0
 
 
+def _atomic_write(p, text: str) -> None:
+    """只用同一专题的有效旧记录轮换备份。"""
+    from ..paths import atomic_write_text
+    backup = False
+    if p.is_file():
+        try:
+            old = json.loads(p.read_text(encoding="utf-8"))
+            backup = isinstance(old, dict) and old.get("short_name") == json.loads(text)["short_name"]
+        except (ValueError, RecursionError):
+            pass
+    atomic_write_text(p, text, backup=backup)
+
+
 def state_path(short: str):
     safe = re.sub(r"[^A-Za-z0-9_\-]", "_", short or "unknown")
     return paths.data_dir() / "进度" / f"{safe}.json"
 
 
 def load(short: str):
-    """读某专题的本地记忆；没有/损坏/短名不符返回 None。"""
+    """读某专题的本地记忆；没有/损坏/短名不符返回 None。
+    主文件损坏（断电等写到一半）时自动回退 .bak / .tmp。"""
     if not short:
         return None
     try:
         p = state_path(short)
-        if not p.exists():
-            return None
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("short_name") != short:
-            return None
-        return raw
+        for cand in (p, p.with_name(p.name + ".bak"), p.with_name(p.name + ".tmp")):
+            try:
+                if not cand.exists():
+                    continue
+                txt = cand.read_text(encoding="utf-8")
+                if not txt.strip():
+                    continue
+                raw = json.loads(txt)
+                if isinstance(raw, dict) and raw.get("short_name") == short:
+                    return raw
+            except Exception:
+                continue
+        return None
     except Exception:
         return None
 
@@ -62,9 +84,7 @@ def _update(short: str, train_title=None, mutator=None):
                 pass
         raw["updated_at"] = time.time()
         try:
-            p = state_path(short)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            _atomic_write(state_path(short), json.dumps(raw, ensure_ascii=False))
         except Exception:
             pass
         return raw
@@ -128,12 +148,20 @@ def snapshot_from_state(raw: dict, meta):
         return None
     if [s.key for s in states] != [m.key for m in meta.modules]:
         return None
-    snap = progress_mod.Snapshot(
-        states=states,
-        overall_recognized=float(raw.get("overall_recognized") or 0),
-        overall_studied=float(raw.get("overall_studied") or 0),
-        overall_cap=float(raw.get("overall_cap") or meta.total_cap),
-    )
+    try:
+        snap = progress_mod.Snapshot(
+            states=states,
+            overall_recognized=float(raw.get("overall_recognized") or 0),
+            overall_studied=float(raw.get("overall_studied") or 0),
+            overall_cap=float(raw.get("overall_cap") or meta.total_cap),
+        )
+    except (ValueError, TypeError, OverflowError):
+        return None
+    values = [snap.overall_recognized, snap.overall_studied, snap.overall_cap]
+    for s in states:
+        values.extend((s.cap, s.studied, s.raw_credit, s.recognized))
+    if not all(math.isfinite(v) and v >= 0 for v in values):
+        return None
     return snap, str(raw.get("saved_at") or "")
 
 
@@ -146,7 +174,7 @@ def load_calibration(short: str, default: float = SEC_PER_UNIT_DEFAULT) -> float
         v = float(raw.get("sec_per_unit"))
     except Exception:
         return default
-    if v != v or v <= 0:  # NaN/非正数
+    if not math.isfinite(v) or v <= 0:
         return default
     return max(SEC_PER_UNIT_MIN, min(SEC_PER_UNIT_MAX, v))
 
@@ -158,7 +186,7 @@ def save_calibration(short: str, sec_per_unit: float, train_title: str = None) -
         v = float(sec_per_unit)
     except Exception:
         return
-    if not (v > 0) or v != v:
+    if not math.isfinite(v) or v <= 0:
         return
     v = round(max(SEC_PER_UNIT_MIN, min(SEC_PER_UNIT_MAX, v)), 1)
     _update(short, train_title, lambda raw: raw.__setitem__("sec_per_unit", v))

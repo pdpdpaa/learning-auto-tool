@@ -65,7 +65,12 @@ DEFAULT_RULES = {
     "ylxue": {
         "url_keywords": ["wfgyxx", "ylxue"],          # 主站网址包含这些关键字即视为该平台
         "center_tabs": ["专业课", "公需课"],           # 页面识别不到 tab 时的兜底
-        "view_texts": ["查看课程", "进入学习", "去学习", "查看培训班"],
+        # 界面「常用平台」下拉选项（数据/rules.json 里可按同样格式继续追加）
+        "sites": [
+            {"name": "昌邑", "url": "http://www.wfgyxx.cn/"},
+            {"name": "坊子", "url": "https://www.fzqwdx.net/"},
+        ],
+        "view_texts": ["查看课程", "进入学习", "去学习", "查看培训班", "开始学习", "继续学习", "开始观看", "继续观看", "立即学习"],
         "select_texts": ["开始选课", "继续选课", "去选课", "立即选课", "开始报名", "去报名", "立即报名", "继续报名"],
     },
     # 教师教育网（山东省教师教育网 / 智慧学习平台 yxjc.qlteacher.com + player.qlteacher.com）
@@ -75,7 +80,7 @@ DEFAULT_RULES = {
         "api_lessons": "/api/lesson/lessons/my?projectId={project_id}",
         "api_learning_url": "/api/lesson/learning/url?projectId={project_id}&lessonId={lesson_id}",
         "api_learning": "/api/learning",         # 播放器接口前缀
-        "monitor": True,                          # 全部学完后自动监测新课程
+        "monitor": False,                         # 全部学完后自动监测新课程（已停用：课程由用户手动选好）
         "monitor_interval": 600,                  # 监测间隔（秒）
         "exam_mode": "auto",                      # auto 自动作答 / manual 人工完成
         "finished_statuses": [1, 2],              # 课程学习状态：1 已完成 / 2 超时完成
@@ -110,3 +115,32 @@ def load_rules() -> dict:
         return _merge(DEFAULT_RULES, raw)
     except Exception:
         return copy.deepcopy(DEFAULT_RULES)
+
+
+def ylxue_sites() -> list:
+    """公需课/专业课常用平台列表：[(显示名, 网址), ...]。
+    来源：数据/rules.json 的 ylxue.sites（未填写时用内置默认：昌邑、坊子）。
+    rules.json 里的 sites 是列表会整体覆盖默认值，新增地区请把已有条目一并保留。"""
+    rules = load_rules()
+    out = []
+    seen = set()
+    raw = ((rules.get("ylxue") or {}).get("sites") or [])
+    if isinstance(raw, dict):
+        raw = [{"name": k, "url": v} for k, v in raw.items()]
+    if isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, dict):
+                name = str(it.get("name") or "").strip()
+                url = str(it.get("url") or "").strip()
+            else:
+                name, url = "", str(it or "").strip()
+            if not url.lower().startswith(("http://", "https://")):
+                continue
+            key = url.rstrip("/").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((name or url, url))
+    if not out:
+        out = [("昌邑", "http://www.wfgyxx.cn/"), ("坊子", "https://www.fzqwdx.net/")]
+    return out

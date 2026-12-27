@@ -536,3 +536,413 @@ curl -A "Mozilla/5.0" -s -o /dev/null -w "%{http_code}\n" \
 3. 有考试时：自动作答，还是遇到考试就暂停等你人工完成？
 4. 是学完整年全部，还是只学某个培训班/某几个模块到指定学时？
 5. 学习记录保存到哪个目录？（默认桌面 `继续教育学习记录`）
+
+
+---
+
+# 附录 A：适配与通用说明（原 适配与通用说明.md）
+
+### 1. 整体设计：三层结构，专用优先、通用兜底
+
+```
+启动 → 打开系统浏览器（CDP 复用真实浏览器，不内置浏览器内核）
+     → 自动识别平台类型
+         ├─ 命中教师教育网（qlteacher.com）→ core/site_qlteacher.py：
+         │     手动登录 → 我的课程 → 播放页 → 视频(弹题/报错弹窗) / 图文 / 文档 / 链接 / 考试
+         │     → 学完自动监测新课程（定时刷新课程列表，出现新课自动继续）
+         ├─ 命中专用适配（如 ylxue / 亿学云插件版：wfgyxx.cn 及同类地区平台）
+         │     → core/site_ylxue.py：登录(含图形验证码) → 学习中心 → 培训班 → 我的课程 → 课时播放/极速模式
+         └─ 未命中 → core/engine.py 通用学习流程：
+               登录墙处理 → 关闭弹窗 → 章节测验(题库/AI) → 视频播放/续播 → 文章阅读
+               → 每日签到 → 点击「未学完/去学习/下一节/下一页」→ 完成检测
+```
+
+> 本项目**不内置浏览器内核**：运行时查找本机 Edge / Chrome，以独立用户目录（`数据/browser_profile`）启动并通过 CDP 连接；界面不打包 exe，只维护源码。
+
+- 所有流程都按**页面文本 + 语义**驱动，不写死课程数量、年份、培训班名称；每年换课、换培训班无需改代码。
+- 日志、进度、配置全部在程序目录的 `数据/` 下（只写数据文件，不动程序）。
+
+### 2. 登录方式（统一界面固定：手动登录 · 最通用）
+
+程序只做三件事：**打开页面 → 自动点开登录框并等你登录 → 检测到你已登录后进入学习中心扫描并开始学习**。统一界面（`main.py`）已固定为手动登录，不再提供自动登录选项，也不需要安装 ddddocr / onnxruntime / opencv / numpy（以下自动登录说明仅作旧版记录）。
+
+- **手动登录（推荐·最通用，默认）**：程序打开页面并自动点开「登录 / 注册」登录框，然后等待你在浏览器窗口里自己登录（账号密码 / 图形验证码 / 扫码 / 短信均可）；检测到登录成功（页面不再出现登录入口/登录框）后自动进入学习中心遍历培训班并学习。会话保存在 `数据/browser_profile`，通常无需每次登录。
+- **自动登录（需安装 ddddocr，失败自动转手动）**：可选。用账号密码 + ddddocr 识别图形验证码（支持位图与 SVG 数据图验证码、真实点击刷新/提交、多站点登录入口结构）；多次失败或本机未安装 ddddocr 会自动转为手动等待。
+- **依赖说明**：默认手动登录，运行只需 `customtkinter + playwright + pillow`（见 `requirements.txt`），**无需 ddddocr / onnxruntime / opencv / numpy**；当前按约定不打包 exe。
+
+### 3. 按「使用模块」启用专用适配（下拉选择，不串平台）
+
+统一界面顶部「使用模块」决定调用哪个引擎/适配：`公需课 / 专业课（昌邑、坊子等）`→ `LearningEngine` + 仅尝试 `YlxueSite`；`教师教育网（qlteacher）`→ `LearningEngine` + 仅尝试 `QlteacherSite`；`暑期研修（国家中小学智慧教育平台）`→ `core.smartedu.StudyEngine`。所选平台页面未被识别时写一条 warn 日志并按通用流程尝试（或由用户核对网址/模块）。旧 `module=auto` 配置仍兼容（依次尝试 qlteacher、ylxue）。
+
+`core/site_ylxue.py: detect_ylxue(page, rules)` 判断条件（任一命中即用专用流程）：
+
+1. 页面任意 iframe 的 URL 同时包含 `plugservice` 和 `ylxue`（ylxue 插件平台通用特征，与地区/域名无关）；
+2. 页面 URL 包含 `rules.json → ylxue.url_keywords` 中的任一关键字（默认 `wfgyxx`、`ylxue`）；
+3. 打开页面时先立即识别，若 iframe 加载慢，通用流程运行中每 2.5 秒复查（最多 8 次），识别到后自动切换到专用流程。
+
+新增同类型地区平台：把其域名关键字加进 `数据/rules.json` 的 `ylxue.url_keywords` 即可，不用改代码。
+
+### 3.1 教师教育网（qlteacher）专用适配 · 每年通用、自动监测
+
+适用站点：`https://yxjc.qlteacher.com/project/{项目编号}/lesson/learn`（我的课程页）+ `https://player.qlteacher.com/learning/{token}`（播放页）。
+识别方式：页面 URL（或任意 iframe）包含 `rules.json → qlteacher.url_keywords`（默认 `qlteacher.com`）即启用，且优先于其他适配。
+
+#### 使用步骤
+1. 界面「课程 / 学习中心网址」填**我的课程页完整网址**（例如 `https://yxjc.qlteacher.com/project/cz2026/lesson/learn`，每年的项目编号不同，直接复制浏览器地址栏即可，程序从网址里解析项目编号，不写死年份）。
+2. 登录方式保持「手动登录（推荐·最通用）」。点「开始学习」后程序打开该页；若未登录会在日志提示并在浏览器窗口等你手动登录（账号密码 / 验证码 / 扫码均可），检测到登录态后自动继续。登录会话保存在 `数据/browser_profile`，下次通常免登录。
+3. 程序自动列出全部课程及状态（已完成 / 超时完成 / 未完成 / 未学习），逐门进入学习：
+   - **视频**：自动静音、按设置倍速驱动播放；自动处理视频内嵌弹题（题目数据里带选项 `right` 标记，优先按标记作答，失败自动换组合重试，连续失败尝试跳过）；自动点掉平台报错弹窗（"出错了 / 记录学习进度失败 / 请刷新"等）并重查状态；是否达标以平台 `activity/{id}` 的完成状态为准，视频 45 秒无进展自动重载活动页，多轮仍不动则跳过等下一轮。
+   - **图文 / 文档 / 链接**：打开页面由平台组件自己计时上报，程序每 6 秒查一次完成状态，进度停滞会自动重载。
+   - **考试 / 测试**（`考试处理=自动作答`）：自动交卷，答题按简单分层依次取用：上次交卷返回的 `rightAnswer` → 题目自带 `right` 标记 → 本地题库 / AI 兜底 → 轮换猜。未通过会用返回的正确答案重新提交（最多 5 次），仍不过或选择「人工完成」则改为等待——你在浏览器里手工提交后程序自动继续下一项（最长等 40 分钟）。
+     - **本地题库 / AI 兜底**：题目来自接口且带题干/选项文字时，先用 `数据/题库.json` 匹配（题干相似度 ≥0.86，答案可写字母/多选字母/选项文字），未命中且界面填了完整的 OpenAI 兼容 AI 配置时再请 AI 作答；严格遵循界面「答题来源」设置（题库优先 + AI兜底 / 仅题库 / 仅AI），AI 未配置或调用失败只写一条警告日志并自动跳过，不影响其他方式。
+     - **页面 DOM 兜底（接口没返回题目时）**：自动从当前页面（`app-learning-test`，找不到则整个页面）识别题目块、题干、单选/多选选项文字，能题库/AI 作答就照答，否则按"单选逐次换选项、多选先全选后续递减"的方式最多试 3 次（会点「提交」并处理「确定」确认弹窗，失败时点「重新答题」重来），仍未通过转人工。不依赖接口 `examItems`，用于平台把题目只渲染在页面上或接口字段变化的情况。
+   - **资源下载类（resource）**：需逐项点击下载才计时，暂不自动处理（通常不是必学）；**作业 / 任务类**自动跳过。
+   - 未知的新活动类型：日志会明确提示"未识别的活动类型「xxx」，跳过"，不影响其他活动。
+4. 全部课程学完后：
+   - 按界面「监测新课」间隔（默认 10 分钟，可选 5 分钟 / 10 分钟 / 30 分钟 / 1 小时 / 关闭）定时重新拉取课程列表；出现新课程/新课次/未完成课程时自动继续学习，无需重启程序；点「停止」结束。
+   - 选「关闭」则学完即结束，状态标为「已完成」。
+
+#### 平台接口（改版时对照，全部运行时动态读取，不写死课程/年份/token/活动 ID）
+| 用途 | 请求 |
+|---|---|
+| 我的课程 | `GET /api/lesson/lessons/my?projectId={项目编号}`（未登录返回 `code=401`） |
+| 取学习地址 | `GET /api/lesson/learning/url?projectId={项目编号}&lessonId={课程ID}` → `https://player.qlteacher.com/learning/{token}` |
+| 课程结构 | `GET /api/learning/{token}/course`（sections → courseSessions，含活动类型/必学/状态/学时/弹题） |
+| 活动详情 | `GET /api/learning/{token}/activity/{活动ID}`（actToken / studyTime / duration / examItems / 状态） |
+| 计时上报 | `PUT /api/learning/{token}/duration/{video\|doc\|txt\|link}/{活动ID}/{actToken}/{秒数}`（`-1` 为结算请求） |
+| 交卷 | `POST /api/learning/{token}/test`，body `{token, activityId, answers:[{questionId, answer}]}` |
+| 页面组件 | `app-video-local`（原生 video#local_player）/ `app-learning-video` / `app-learning-txt` / `app-learning-doc` / `app-learning-test` / `app-learning-video-question`（弹题） / `.ant-modal`（报错弹窗） |
+
+> 所有接口都在**页面上下文用 fetch（自动带登录 Cookie）**调用，不依赖额外鉴权头，也不需要抓包填 token。
+
+#### 改版时怎么改（由易到难，通常第 1 步就够）
+1. **只改 `数据/rules.json`（重启生效）**：
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `qlteacher.url_keywords` | `["qlteacher.com"]` | 命中这些域名的页面走本适配（换域名/测试 mock 时改这里） |
+| `qlteacher.api_lessons` | `/api/lesson/lessons/my?projectId={project_id}` | 课程列表接口路径（`{project_id}` 占位） |
+| `qlteacher.api_learning_url` | `/api/lesson/learning/url?projectId={project_id}&lessonId={lesson_id}` | 取学习地址接口路径 |
+| `qlteacher.api_learning` | `/api/learning` | 播放器接口前缀 |
+| `qlteacher.monitor` | `true` | 全部学完后是否自动监测新课程 |
+| `qlteacher.monitor_interval` | `600` | 监测间隔（秒） |
+| `qlteacher.exam_mode` | `"auto"` | `auto` 自动作答 / `manual` 人工完成 |
+| `qlteacher.finished_statuses` | `[1, 2]` | 课程学习状态里视为"已完成"的值（1 已完成 / 2 超时完成） |
+
+> 取值优先级：**在 `rules.json` 里手动改过（与内置默认不同）的 `monitor / monitor_interval / exam_mode` 优先于界面下拉框**；若 `rules.json` 里保持默认值，则以界面「监测新课 / 考试处理」设置为准。`monitor_interval` 单位秒，可填任意正整数。
+
+2. **接口字段小调整**：改 `core/site_qlteacher.py` 顶部的纯逻辑函数（`collect_lessons` 课程收集 / `lesson_status` / `act_need_learn` 必学判定 / `activity_finished` 完成判定 / `exam_questions` 与 `video_question_groups` 题目解析 / `build_test_answers` 交卷答案 / `parse_test_result` 交卷结果），并用 `tests/logic_test.py` 的 `test_qlteacher_logic` 验证。
+3. **页面 DOM/文案变化**：改 `core/site_qlteacher.py` 里的注入 JS 常量：`PAGE_STATE_JS`（页面状态读取、弹题与报错弹窗文字正则）、`VIDEO_DRIVE_JS`（播放视频）、`ANSWER_VIDEO_QUESTION_JS`（点选弹题选项/提交）、`ERR_MODAL_HANDLE_JS`（点掉报错弹窗）、`DOM_EXAM_JS / DOM_ANSWER_EXAM_JS`（试卷页面 DOM 兜底读题/点选项/提交，选项按 `label` 包裹 `radio/checkbox` 或按 `name` 分组识别）、`CONFIRM_EXAM_JS / DOM_RETAKE_JS`（交卷确认弹窗、重新答题按钮，按钮文字在正则里改）。
+4. **新增活动类型**：在 `TIMED_TYPES` / `EXAM_TYPES` / `RESOURCE_TYPES` / `TYPE_CN` 中登记，并在 `_study_activity` 中补一个分支即可。
+
+#### 界面新增选项（教师教育网相关）
+- **监测新课**：`5 分钟 / 10 分钟 / 30 分钟 / 1 小时 / 关闭` → 存 `ql_monitor_interval`（秒，0=关闭）与 `ql_monitor`。
+- **考试处理**：`自动作答（推荐） / 人工完成（遇考试暂停）` → 存 `ql_exam_mode`（`auto` / `manual`）。
+
+#### 通用性与已知边界
+- 课程、章节、活动、题目、学时、token、活动 ID 全部运行时从接口读取，**每年换项目/换课/换年份不用改代码**，只需把界面网址换成当年课程页地址。
+- 视频以平台上报的 `activity` 完成状态为准，不依赖本地进度文件；本地 `store.mark` 只用于统计展示。
+- 防后台暂停：注入脚本屏蔽 `document.hidden / visibilityState / visibilitychange`，窗口最小化或切到后台时页面计时器不会停。
+- 若遇人脸识别、结业考试人工监考、资源下载类必学活动、或平台把视频放进跨域 iframe / 腾讯播放器且取不到 `<video>` 元素，程序会在日志提示并在多轮重试后跳过，需人工处理。
+- 试卷 DOM 兜底靠页面结构启发式识别（`label` 包 `input[type=radio/checkbox]` 或同 `name` 分组）；若真实考试页结构特殊识别不到题目，会写日志"接口未返回题目且页面也未识别到题目"并转人工等待，按日志里的页面结构补一下 `DOM_EXAM_JS` 的分组/按钮文字即可。AI 作答为同步网络请求（放在后台线程，不阻塞界面），超时 45 秒、失败自动跳过。
+- **不内置浏览器内核、不打包**：复用本机 Chrome / Edge。
+
+### 3. 通用平台可调项（数据/rules.json，改完重启生效）
+
+`数据/rules.json` 已自动生成，可覆盖 `core/rules.py` 的默认值（只写要改的字段）：
+
+| 字段 | 作用 |
+|---|---|
+| `login.username_selectors` / `submit_texts` | 登录框账号输入框选择器、登录按钮文字 |
+| `video.play_texts` | 播放按钮文字 |
+| `quiz.container_selectors` / `submit_texts` / `confirm_texts` | 题目块选择器（留空自动识别）、提交按钮、确认弹窗文字 |
+| `reading.article_selectors` / `task_texts` | 文章容器选择器、任务提示文字 |
+| `checkin.click_texts` / `done_texts` | 签到按钮文字、已签到文字 |
+| `next.unfinished_texts` / `finished_texts` / `next_texts` / `pagination_texts` | 「未学完/去学习」等入口、已完成标记、下一节、翻页 |
+| `next.center_texts` | 通用平台登录后停留首页时，尝试点击的「学习中心/我的课程」等入口 |
+| `popup.dialog_selectors` / `dismiss_texts` | 弹窗容器与关闭按钮文字 |
+| `complete_texts` | 整课完成提示文字 |
+| `ylxue.url_keywords` | ylxue 平台的域名关键字 |
+| `ylxue.center_tabs` | 学习中心培训班标签页兜底（页面识别不到 tab 时使用，默认「专业课」「公需课」） |
+| `ylxue.view_texts` / `select_texts` | 培训班卡片按钮文字（默认已含 查看课程/进入学习/去学习/查看培训班、开始选课/继续选课/去选课/立即选课） |
+
+专用适配也会动态发现学习中心页面上的培训班标签页（专业课 / 公需课 / 选修课 / 其它），识别不到才用 `ylxue.center_tabs`；若页面同时带年份筛选（如 全部 / 2026 / 2025…），自动切到当前年份后只遍历培训班类型，历史年份不逐个空点。
+
+### 4. 适配一个全新平台（两种方式）
+
+#### 方式 A：只改配置（优先尝试）
+1. 用浏览器手动登录并进入学习页，F12 看页面结构；
+2. 把上表中对应文字/选择器写进 `数据/rules.json`；
+3. 直接点「开始学习」跑通用流程。多数普通继续教育平台（原生 `<video>` + 文本按钮）无需写代码。
+
+#### 方式 B：加一个专用适配文件（结构复杂、iframe 嵌套、有风控时）
+照 `core/site_ylxue.py` 写一个新文件 `core/site_xxx.py`：
+
+```python
+def detect_xxx(page, rules=None) -> bool:
+    """检查 page.frames 的 URL / 页面特征，返回是否命中。"""
+
+class XxxSite:
+    def __init__(self, url: str, rules: dict = None): ...
+    async def run(self, eng):
+        """eng 提供：_current_page() / _frames(page) / _eval(frame, js, arg, default) /
+        _sleep(sec) / _reload_page() / _finish_completed() / _set_status(text) / log(level, msg) /
+        store(进度落盘) / settings / rules / stop_event / pause_event"""
+        ...
+        return "completed" | "stopped" | "error"
+```
+
+然后在 `core/engine.py` 的 `_detect_site(page)` 里按顺序判断并实例化即可（约 3 行代码）：
+
+```python
+if detect_xxx(page, self.rules):
+    self.site = XxxSite(self.url, self.rules)
+```
+
+`eng` 上可直接复用的工具：`_eval`、`_frame_with_text`（ylxue 里的写法可参考）、`_sleep`（可被停止打断）、`_wait_if_paused`、`store.mark/has`、`settings`、`rules`。
+
+### 5. 通用性相关的关键机制
+
+- **登录**：通用流程检测可见密码框 → 自动填入并点击登录；失败/有滑块/扫码时提示手动，登录后自动继续。
+- **视频**：自动播放、静音、保活、暂停恢复、卡顿恢复、完成后按签名记录不重复统计；平台锁倍速时自动按 1× 正常播。
+- **章节测验**：本地题库（`数据/题库.json`，支持字母/多选/选项文字/序号）+ 可选 OpenAI 兼容 AI 兜底。
+- **阅读/签到/翻页**：文本启发式；iframe 内的任务也会遍历处理；只在当前站点同域标签页操作，忽略浏览器扩展页面。
+- **学习模式（界面下拉二选一，仅 ylxue 专用流程）**：`极速模式（直接拉到视频结尾）`（默认）=拦截 `**/MyPlayer*.js` 去掉「最后 2 分钟禁止快进」前端限制（Alook 模式），直接把 currentTime 设到 duration 触发 ended，只有网站把课时标成「已学完」才计数，否则自动回退原速完整播放；`正常模式（按时间原速看完）`=不改播放器、不跳转，按时间原速完整播放（平台锁 1×）。
+- **断点续学**：进度存 `数据/progress/progress_*.json`（暑期研修单独存 `数据/暑期研修/进度/{short}.json`），换年度/换课程不影响（按平台网址区分文件）；更换平台只需在界面改网址。
+
+### 6. 日志
+
+- 每次运行自动生成 `数据/logs/学习日志_YYYYMMDD_HHMMSS.txt`（保留最近 40 份），内容与界面日志一致：启动参数、平台识别结果、每一步操作、跳过/回退原因、错误、结束状态与累计统计。
+- 日志不记录密码；界面日志框随时可看，点「打开数据目录 → logs」可找到文件。
+- 程序只写 `数据/`，不改浏览器和系统设置。
+
+### 7. 测试
+
+```bash
+python tests\logic_test.py                 # 纯逻辑单元测试（不启动浏览器，约 5 秒；含教师教育网接口解析/必学判定/弹题与试卷作答/规则覆盖）
+python tests\e2e_test.py                   # 本地模拟通用继续教育平台端到端测试（约 45 秒，需系统 Edge/Chrome）
+python tests\e2e_qlteacher_test.py         # 本地模拟教师教育网（yxjc + player 接口/播放页组件）端到端测试（约 45 秒，需系统 Edge/Chrome）
+```
+
+> 运行需安装依赖：`pip install customtkinter playwright`（无需 ddddocr，除非启用自动登录）。
+> `tests/e2e_qlteacher_test.py` 的模拟站点覆盖：手动登录态检测、课程列表（跳过已完成）、视频播放 + 视频内嵌弹题自动作答、图文计时、考试三条路径（接口题目按 `rightAnswer` 重提通过 / 接口无题目时页面 DOM 兜底读题并第 2 次猜中 / 接口题目带文字时本地题库首次命中通过）、学完后自动监测到新上线课程并继续学习、日志落盘。
+
+合成/模拟测试用 `tests/logic_test.py`、`tests/test_unified.py`、`tests/e2e_test.py`、`tests/e2e_qlteacher_test.py` 与 `tests/smartedu/`；真实平台操作前请确认账号已选课或仅操作已学完课时。
+
+---
+
+# 附录 B：暑期研修技术记忆（原 暑期研修_技术记忆.md）
+
+> 技术记忆：给很久以后回来修改的人 / AI。使用说明看根目录 `README.md`；本文件记录暑期研修核心（`core/smartedu/`）的平台规则、引擎策略与改版入口，其余两模块（公需课/专业课 ylxue、教师教育网 qlteacher）见本文附录 A。
+> 2026-12-23 已合并为统一程序（`main.py` 三模块下拉；数据隔离在 `数据/暑期研修/`），以下路径均按合并后的统一工程表述。
+
+### 1. 概览与环境
+
+- 目标平台：国家中小学智慧教育平台「暑期教师研修」专题，当前默认 `https://basic.smartedu.cn/training/2026jjsqpx`（2026 年·基础教育，5 模块 10 学时）。
+- 交付形态：已合并进统一程序「继续教育自动学习工具」（根目录 `main.py`，customtkinter 单窗口，模块下拉选「暑期研修」→ `core.smartedu.StudyEngine`）；源码运行（**不打包 exe**），**不内置浏览器内核**（Playwright `channel="msedge"/"chrome"` + 持久化资料 `数据/暑期研修/浏览器资料`）。
+- 登录：**完全手动**（账号、密码、勾选同意协议、滑块/短信/扫码都由用户完成）；程序在登录阶段只做只读检测，不点登录表单、不碰滑块。
+- 学习策略：固定 **1.0x** 静音播放，按模块缺口只观看凑够认定学时所需的片段，自动点学习提示弹窗，到点暂停并切下一段/下一模块，逐模块核对并校准。
+- 已验证环境：Windows 11、Python 3.14（带 tkinter）/3.13、playwright 1.66.1、customtkinter 6.0.0。要求 Python ≥3.10（代码用了 `X | None` 语法）。依赖 `playwright`、`customtkinter`、`pillow`（见根 `requirements.txt`）；新电脑不需要 `playwright install`（只用系统 Edge/Chrome）。
+- 运行时目录：主数据在根 `数据/`（`config.json`、`rules.json`、`progress/`、`browser_profile/`、`logs/`）；暑期研修独立隔离在 `数据/暑期研修/`：`cache/meta_{short}.json`（清单缓存）、`进度/{short}.json`（本地断点记忆：上次进度快照+校准节奏，按专题短名分文件）、`日志/smartedu_*.log`、`浏览器资料/`。`core/smartedu/paths.py` 便携定位，程序目录不可写时回退 `%LOCALAPPDATA%/继续教育自动学习工具/暑期研修`。
+
+### 2. 运行 / 测试 / 交接
+
+```bash
+## 在统一工程根目录（继续教育自动学习工具/）
+python main.py                                                  # 启动统一界面 → 使用模块选「暑期研修」
+python -m unittest discover -s tests/smartedu -p "test_*.py"    # 暑期研修核心 49 用例，~60s，离线无需账号
+python tests/logic_test.py                                      # 公需课/教师教育网/通用逻辑
+python tests/test_unified.py                                    # 三模块配置/分流/界面切换
+python tests/e2e_test.py                                        # 本地模拟通用平台全流程（约 1 分钟，需 Edge）
+python tests/e2e_qlteacher_test.py                              # 本地模拟教师教育网全流程（约 1~2 分钟，需 Edge）
+```
+
+- 迁移规则：整个工程文件夹拷走即可；**不带 `数据/`**（浏览器资料与设备绑定，缓存/日志/配置新机自动重建）。
+- 原独立版（`教师暑期研修自动学习/`）已合并进统一工程，`tools/`、`启动助手.bat`、`运行测试.bat`、`test_ui_smoke.py` 已不再随工程提供；真实诊断可用界面日志或自行写 Playwright 脚本。
+- 变更记录：见仓库 git 提交历史；主要改动同步写入 `README.md` 与各文档。
+
+### 3. 运行时序
+
+> 合并后（统一 `main.py`）：选「暑期研修」→ `start_study` → `_prepare_run_ui` → `_start_smartedu` 后台线程：`resolve_meta`（解析日志进界面；期间可点停止/关闭，`_stop_requested` 生效）→ `SmStudyEngine(settings, meta, on_log/on_status/on_progress/on_finished)` → `eng.run()`；主线程 `_poll_queue` 消费 `log/status/progress/sm_result/done`：`progress` 刷新右上角学时卡片（已认定/已学习/总学时/完成进度）与状态徽标，`sm_result` 决定 `completed/stopped/partial/error` 徽标。检测按钮 `detect_summer_topic` 在后台调 `find_latest_training()`，把探测到的专题网址填回网址框。
+>
+> 以下为原独立版 GUI 时序（作为行为参考保留，控件与回调细节已由统一 `main.py` 的消息队列替代）：
+
+**启动界面**：`App.__init__` → `config.load_settings()` → `discover.load_cached_meta(train_url)`（只读缓存/内置种子，不联网；拿不到则 `pending_meta` 占位）→ 建 UI（动态模块行）→ `_load_last_snapshot()`（经 `state.load(short)` → `state.snapshot_from_state`：仅当短名与模块 key 列表一致才回显该专题本地记忆，带「记录时间」）→ 启动 `_poll`（单定时器，120ms）。
+
+**点「开始学习」**：`_on_start`：`_save_settings_from_ui()` → `parse_train_url` 校验（非法网址只记日志/状态，不建线程）→ 若 `_detecting` 则拒绝 → 生成 `数据/日志/run_YYYYmmdd_HHMMSS.log` 路径写入 `settings["log_path"]` → 启动 `_run_job(settings)` 后台线程：
+1. `discover.resolve_meta(url, log=dlog)`（`dlog` 同时写 run 日志文件 + 入队显示）；
+2. 失败 → `dlog("error", …)` + `("finished","error")`；
+3. 成功 → `("meta", meta)` → `StudyEngine(settings, meta, …).run()`（引擎打开同一 `log_path` 追加写）。
+
+**点「检测最新专题」**：`_on_detect`（若 running/`_detecting` 则提示并返回）→ `_detecting=True`、禁用按钮、`数据/日志/detect_*.log` → `_detect_job`：`find_latest_training(log=dlog)` → 无 → `("detect_done", None)`；有 → `resolve_meta(url, force=True, log=dlog, auto_switch=False)` → `("meta", meta)`、`("detect_done", 标题)` → 主线程 `_handle_meta` 重建行/标题，`_handle_detect_done` 写回 `var_url` 与配置、`_detecting=False`、恢复按钮。
+
+**主线程队列** `_poll` 处理：`log (level,msg)`、`status(text)`、`progress(snap)`（渲染并 `_save_snapshot`）、`meta(meta)`（`_handle_meta`）、`detect_done(title)`、`finished(result)`（恢复按钮、`engine=None`、重置 `_stop_requested`；`completed` 弹完成框、`error` 弹警告；`_closing` 时跳过弹窗）。
+
+### 4. 代码地图
+
+| 文件（合并后路径） | 职责 / 关键点 |
+|---|---|
+| `core/__init__.py` | 统一工程 `__version__="1.0.0"`、`APP_TITLE="继续教育自动学习工具"`、`APP_DISCLAIMER="仅供学习交流"`（`main.py` 顶部标题与窗口标题使用） |
+| `core/smartedu/__init__.py` | 模块说明（暑期研修，原「教师暑期研修自动学习」核心） |
+| `core/smartedu/state.py` | 本地断点记忆（`数据/暑期研修/进度/{short}.json`）：`state_path/load/_update(RLock 读改写)`、`snapshot_payload(meta,snap)`、`save_snapshot(short,payload)`（写 `module_keys` 签名）、`snapshot_from_state(raw,meta)`（校验 short+key 列表，不一致返回 None）、`load_calibration/save_calibration`（默认 2700，夹 900~10800，保留 1 位）；快照与校准写同一文件互不覆盖 |
+| `main.py`（统一 `App`） | 三模块统一界面：顶部副标题/免责声明、`使用模块` 下拉（`_on_module_change` 记住各模块网址并切换界面：学习模式仅 ylxue 显示；右上角 4 个统计卡片 `_update_stat_tiles`：ylxue/qlteacher 显示已看课时/完成测验/阅读文章/每日签到，smartedu 显示已认定学时/已学习学时/总学时/完成进度）、`_collect_settings/_apply_settings_to_ui`、`start_study`（smartedu 走 `_start_smartedu` 后台线程调用 `core.smartedu.StudyEngine`；ylxue/qlteacher 走 `LearningEngine`）、`toggle_pause/stop_study`（含专题解析阶段 `_stop_requested` 可取消）、`detect_summer_topic`（`find_latest_training` 探测最新专题并填网址）、`_poll_queue/_handle_progress/_handle_status/_on_worker_done/_on_close`；窗口按屏幕自适应 `min(1180, sw-40) × min(820, sh-116)`（防小屏底部按钮被遮挡） |
+| `core/engine.py` | 通用/ylxue/qlteacher 引擎（`LearningEngine`，见本文附录 A）；`_detect_site` 按 `settings["module"]` 只调用对应适配 |
+| `core/smartedu/discover.py` | `parse_train_url`、`pending_meta`、`_http_get`（s-file-1/2 轮询，重试）、`_get_json`、`_active_courses`（只排除 status `0/"0"/False` 与 train_id 不符）、`_num/_video_duration`、`build_meta_dict`、`_cache_path/_read_cache/_seed_meta/load_cached_meta/_save_cache`、`_fetch_raw`（并行取每课 relative_infos→fulls；单课失败 warn；空课程/0 视频报错）、`candidate_short_names/probe_training/find_latest_training`（返回 `(专题网址, short_name, train_info)`）、`resolve_meta`、常量 `SFILE_HOSTS/TRAIN_URL_TMPL/CACHE_TTL/SHORT_NAME_PATTERNS`、异常 `DiscoverError` |
+| `core/smartedu/meta.py` | 数据类 `Course/Resource/Module/Meta`；`seed_path/load_meta/meta_from_dict/ti_from/course_by_id`（种子路径 `core/smartedu/seed_data.json`） |
+| `core/smartedu/progress.py` | `ModuleState`（`complete = recognized >= cap-0.005`、`ratio`）、`normalize_map`、`evaluate`、`Snapshot`（`overall_recognized/overall_studied/overall_cap/states/complete`）、`snapshot` |
+| `core/smartedu/engine.py` | `PLAY_RATE=1.0`；JS 常量 `HIDE_JS/LOGIN_CHECK_JS/STATE_JS/ENFORCE_JS/PLAY_JS/PAUSE_JS/CLICK_TEXT_JS/DOM_PROGRESS_JS` 与 `_PICK_VIDEO`；`StudyEngine`（回调 `on_log/on_status/on_progress/on_finished`；`log/_set_status/_emit`（同时经 `state.save_snapshot` 落盘本地快照）、`request_stop/set_paused/_wait`、`_launch`（`launch_persistent_context` 不用 CDP，`channel=msedge/chrome`）、`_initial_page/_active_page/_attach_page/_on_dialog`（自动 accept 原生对话框）、`_is_logged_in/_goto_training/_wait_for_login`、`_read_progress/_dom_progress_map/_read_progress_retry`、`_click_text/_dismiss_tip_modal/_handle_enroll`、`_study_url/_open_study/_wait_video_ready/_pause_video`、`_watch`、`_study_loop`（开头 `sec_per_unit = state.load_calibration(short)` 沿用上次校准；实测后 `state.save_calibration`）、`_cleanup/run`） |
+| `core/smartedu/config.py` | 原独立版配置读写（统一界面已改用根 `core/config.py`，本文件仅保留兼容） |
+| `core/smartedu/paths.py` | `app_dir/bundle_dir(_MEIPASS 兼容)/data_dir(=数据/暑期研修)/cache_dir/logs_dir/profile_dir` |
+| `core/smartedu/seed_data.json` | 2026 专题固化数据（train_id `dc6d78f2-…`，short `2026jjsqpx`，library_id `bb042e69-…`，5 模块 11 课 841 视频，~233KB） |
+| `tests/smartedu/` | `test_progress.py`(13) `test_state.py`(5) `test_discover.py`(22) `test_engine_mock.py`(9) = 49；`fixtures/` 真实快照（6.2MB） |
+| `tests/`（根） | `logic_test.py`（ylxue/qlteacher/通用逻辑）、`test_unified.py`（三模块配置/分流/统一界面切换）、`e2e_test.py`、`e2e_qlteacher_test.py` |
+
+### 5. 平台逆向结论（2026jjsqpx 实测；换年按同一结构推导）
+
+1. **专题静态数据（公开 CDN，无需登录；带浏览器 UA 的普通 urllib 可访问；不存在/下线返回 403）**
+   - `https://s-file-1.ykt.cbern.com.cn/teach/api_static/trains/{short}.json` → `train{id,title,max_period,period_conversion_ratio,…}`、`train_phase_list[{id,title,period_hour_limit,total_period_hour,sort_number}]`、`train_course_ids`
+   - `…/teach/api_static/trains/{short}/train_courses.json`（或 `…/trains/{train_id}/train_courses.json`）→ 课程数组：`course_id,title,status(1启用/0停用),phase_id(可空),max_period("2"/"-1"),period(秒),sort_number`
+   - `…/teach/s_course/v2/business_courses/{courseId}/course_relative_infos/zh-CN.json` → `library_id`、`course_detail.activity_set_id`
+   - `…/teach/s_course/v2/activity_sets/{activity_set_id}/fulls.json` → `nodes`（子节点字段 `child_nodes`，不要用 `children`）→ `node_type=="activity"` → `relations.activity.activity_resources[]`：取 `resource_type=="video"`，`resource_id`、`study_time`（秒，清单时长）、`video_extend.title`（标题；没有则 activity.name / node_name）、`video_extend.files[].duration`（真实 media 时长兜底）
+   - 第二个可用域名 `s-file-2.ykt.cbern.com.cn`；`teacher.ykt.eduyun.cn` 的 `/v1/trains/{id}` 是另一套接口，未用。
+2. **学时认定**：独立课程 `recognized=min(已学习, cap)`，`cap=ti`；`ti = max_period>=0 ? max_period : floor(period/2700*10)/10`；阶段 `pool=Σ min(子课已学习, 子课ti)`，`recognized=min(pool, period_hour_limit)`；`total_cap = train.max_period>=0 ? max_period : Σ cap`。2026 实测：大力 2、数智 3、科学 1、心理 1、学科阶段 3（7 子课 ti 12.1/11.4/4.4/7.7/25.4/28.3/10.0）
+3. **学习页 URL**：`https://basic.smartedu.cn/teacherTraining/courseDetail?courseId={cid}&tag={quote(train_title)}&channelId=&libraryId={lib}&resourceId={rid}` 直接可用（`tag` 为专题标题 URL 编码）。
+4. **进度接口**：`/users/{uid}/trains/{tid}/courses_period/actions/list` → `{code:0,data:{course_id: 已学习学时}}`；新账号/无记录时 `data` 可能 `{}`、`[]`、`null` → 视为已学习 0 学时（错误码如 500 不这样处理）。DOM 兜底：培训主页卡片 `div.index-module_box_*` 文本里 `已学习 x`。
+5. **倍速反作弊**：播放中每秒检测，`playbackRate>1.2` 或实际推进速率 >1.2x → `pause()` 并把 `playbackRate` 重置 1（提示“系统检测到倍速播放，已自动暂停学习”）。→ 固定 1.0x；`ENFORCE_JS` 仅保持 `muted=true`、确保 rate=1。
+6. **弹窗**：开始播放后会有学习提示弹窗，按钮文本「我知道了」（也兼容「知道了」）。`CLICK_TEXT_JS` 在 `.ant-modal/.ant-modal-root/.fish-modal/div[role="dialog"]/.el-dialog/.el-message-box/.layui-layer` 内找可见、文本精确匹配的按钮（优先 BUTTON 标签）；`_wait_video_ready` 每 0.5s、`_watch` 每 0.65s 调用；`page.on("dialog")` 自动 accept 原生 alert/confirm（登录页不做自动操作，仅原生对话框会被确定）。
+7. **页面隐藏暂停**：`ctx.add_init_script(HIDE_JS)` 覆写 `document.hidden/visibilityState/webkitHidden/webkitVisibilityState` → 永远可见，切窗口不暂停。
+8. **登录检测** `LOGIN_CHECK_JS`：`location.hostname` 匹配 `(^|\.)smartedu\.cn$`、URL 不含 `/login|/sso|passport|/signin`、页面中可见（宽高≥2）且 top≤650 的 `a/button/div/span` 无文本「登录」「立即登录」（class 含 `un-login` 或 A/BUTTON 才算）→ `logged_in=true`。登录页可能在其它域名/标签页：`_wait_for_login` 遍历所有 page，任一满足 `logged_in && "basic.smartedu.cn" in url` 即成功；无页面且 `_active_page()` 返回 None（浏览器被全关）→ 返回 False 结束。
+9. **续播与时长差异**：真实视频 `duration`（831.16s）≠ 清单 `study_time`（410s）；排序用清单值，看多少/剩余一律用页面实时 `d,t`：`want=min(d-t0-0.8, planned-acc)`。续播会跳到上次位置（如 21.2s）→ 跳变（`delta > rate*dt*1.9+3.5` 或 `delta < -0.5`）不计入 `advance`（22:26 实测 t 0→42.27、advance 20.24 ✓）。
+10. **限时/未开始/未报名/异常**：`_open_study` 若被重定向则点「开始学习/继续学习」并跟踪新标签（等待最多 10×0.6s）；`_handle_enroll` 在培训主页有「立即报名」会点并按弹窗确认（关掉 wenjuan 弹窗）；`STATE_JS.flags`：`login=/请先登录|登录后方能学习|登录已失效|重新登录/ 或 sso 子域/`、`locked=/未解锁|暂未开放|请先完成|非培训面向对象|请报名后再进入学习|需完善个人信息|审核通过后|未到开课时间|培训暂未开始/`、`abnormal=/判定为异常/`（仅 warn 日志）。
+11. **失败弹窗/停留**：若某视频中途停住（`paused` 且页面两秒未被自动恢复；`_watch` 每 2.2s `PLAY_JS`，首次 `big=True` 点 `.vjs-big-play-button`），暂停态 75s 不动 / 播放态 80s 不动 → `stalled`；整体 `(target/1.0)*1.9+240` → `timeout`。
+12. **对话框拦截**：`page.set_default_timeout(12000)`、`navigation 60000`；`page.on("dialog")` 自动 accept 并 warn 日志（含消息前 40 字）。
+
+### 6. 自动发现 / 缓存 / 年度探测
+
+- **解析**：`parse_train_url` 正则 `/training/([A-Za-z0-9_-]+)`（无 scheme 自动补 `https://`；规范化 URL 截到短名末尾，去掉 query/hash/trailing slash）。非法 → `DiscoverError`（界面启动前会拦；`/teacherTraining/courseDetail?...` 不被接受）。
+- **`build_meta_dict(train_url, short, train_info, courses, rels)`**（纯函数，便于测试）：
+  - `_active_courses`：排除 `status in (0,"0",False,"false","False")` 与 `train_id` 不匹配的课；
+  - 独立课程（`phase_id` 不在 phases 内/为空）→ 模块 key `course:{id}`，cap=`ti_from(c, ratio)`，`sort=c.sort_number`；
+  - phase → 模块 key `phase:{id}`，cap=`period_hour_limit`（缺→`total_period_hour`→`period_limit/ratio`），`sort=p.sort_number`，子课=`phase_id==pid`；
+  - 资源遍历：`fulls.nodes` 深度优先，`node_type=="activity"` 取 `activity_resources` 中 `resource_type=="video"`；`seconds = study_time or max(video_extend.files[].duration)`；独立模块 `order` 全模块递增、无 `sub_title`；阶段模块每门子课 `order` 重新从 1 起、`sub_title=子课标题`；`_video_duration` 取 files 里最大 duration。
+  - `total_cap = train.max_period>=0 ? : Σ cap`；`library_id` 取第一门课 relative_infos 的 `library_id`。
+- **`resolve_meta(url, force=False, log=None, auto_switch=True)` 顺序**：
+  1. `force=False` 且缓存 `fetched_at` 距今 `< CACHE_TTL(6h)` → 用缓存；
+  2. 没有缓存**文件**且 short==内置种子短名（2026jjsqpx）→ 直接返内置种子（离线快路径）；
+  3. `_fetch_raw`：拉 `{short}.json`、`{short}/train_courses.json`，`ThreadPoolExecutor(6)` 逐课 `relative_infos` → `fulls`（各自 try/except，失败 warn，该课资源为空）；`active` 为空或全专题 0 视频 → `DiscoverError`（不写缓存）；成功 `_save_cache`（`write_text`，非原子，读时容错）；
+  4. 失败：`stale = _read_cache(short)` 存在 → warn 并用旧缓存（`train_url` 修正为当前网址）；否则 `auto_switch` → `find_latest_training(log)`：
+     - `candidate_short_names(today)`：`for yy in (y, y-1, y+1, y-2, y+2)` × `SHORT_NAME_PATTERNS=("{year}jjsqpx",)`（默认 2026-12 时顺序：2026→2025→2027→2024→2028）；
+     - `probe_training(short, timeout=4.0)`：`_http_get(f"/teach/api_static/trains/{short}.json", timeout=4, retries=1)`，校验 `train.id` 存在；非 200/非 JSON/无 train → None；
+     - 命中且不等于当前 → `_fetch_raw(url, short, info=探测到的 train_info)` → `_save_cache` → 返回；日志 warn `已自动切换到最新探测到的专题：{url}`；都不行 → 抛错。
+- **缓存路径** `数据/cache/meta_{safe_short}.json`：与 `seed_data.json` 同构（`train_id,train_title,train_url,short_name,library_id,total_cap,period_conversion_ratio,modules[]`）+ `fetched_at`（epoch 秒）、`generated_from`。
+- **界面检测**：见 §3；检测刷新时 `resolve_meta(..., auto_switch=False)`；`_handle_meta` 若同 short_name 且旧快照 key 一致则保留当前显示进度，否则重置为空快照。
+
+### 7. 引擎策略（`_study_loop` / `_watch`）
+
+- **恢复/前置**：`run()` 先打开日志（`settings["log_path"]` 追加；否则新建 `run_*.log`），写开场日志（专题名、short、网址、模块/视频/总学时；启动说明）；`_launch()` 按设置 browser：`自动选择`=[msedge, chrome, 内置 chromium]、`Microsoft Edge` 只 msedge、`Google Chrome` 只 chrome；`launch_persistent_context(user_data_dir=数据/浏览器资料, no_viewport, locale=zh-CN, ignore_default_args=["--enable-automation"], args=[autoplay-policy…, disable-blink-features=AutomationControlled, no-first-run, start-maximized…])` + `add_init_script(HIDE_JS)`；`_goto_training` 等 2.5s → `_is_logged_in` → 否则 `_wait_for_login`。
+- **首轮读进度**：`_read_progress_retry(3)`；失败且 `login` → 重新 `_wait_for_login`；成功 → `snapshot`、`_emit`、`_handle_enroll`；`snap.complete` → `completed`（日志“检测到 … 已全部认定，无需再学习！”）。`_read_progress`：注册 `page.on("response")` 匹配 URL 含 `courses_period/actions/list`；goto 培训页；最多等 26s，每 320ms 检查已捕获响应并 `normalize_map`；无响应且 `LOGIN_CHECK_JS.logged_in is False` → `("login")`；否则 DOM 兜底 `_dom_progress_map`（`div[class*="index-module_box_"]` 文本，正则 `已学习\s*([0-9.]+)`，按课程标题最长匹配）。
+- **主循环**（`while not stop_event`）：`pending=[未完成且未被 blocked]`，空 → `partial`；取第一个 `ms`：
+  - `need = max(0, ms.cap - ms.recognized) + buffer`（`buffer` 设置，默认 0.10）；`planned = max(40.0, need * sec_per_unit * 1.03)`；`sec_per_unit` 初值 2700（`meta.period_conversion_ratio` 未直接用于计划，按 2700 起步再校准）。
+  - 候选 `sorted(module.resources, key=lambda r: (-r.seconds, r.order))`，过滤 `skip_res`（已看完/无剩余）、`bad_res`（打开/就绪失败/异常）。
+  - 对每个候选：`_open_study` → `_wait_video_ready(28)` → `STATE_JS` 取 `t0,d`：已 `ended` 或 `t0>=d-2.5` → 加入 `skip_res`；`prev=_last_pos[rid]` 且 `prev>240 and t0<prev-420` → 记 bad_res 跳过（续播位置异常）；`remaining=d-t0-0.8`，`want=min(remaining, planned-acc)`，`want<5` 跳出；`_watch(page, want, res)`。
+  - 结果处理：`stopped` → 返回；`login` → 等登录后重读进度继续；`ended` → `skip_res` 并继续；`done` → `used.append`、日志“本段结束（+acc，累计）”；`stalled/timeout/no_video/error` → warn，adv≥30 计入 used，记 `bad_res`。
+  - 候选耗尽：`got_login` → `_wait_for_login`后重读；`attempted==0 and acc<=0` → `blocked_modules.add(ms.key)`（日志“没有可播放的新视频，暂时跳过该模块”）→ continue；否则收尾核对：
+    - `log` 本段累计、`_wait(2.0)`（可被停止打断）→ `_read_progress()`；返回 login → 等待登录；None → 稍后重试（2s）；否则 `new_snap`；`gained_pool = new_ms.raw_credit - ms.raw_credit`；`gained_rec = new_ms.recognized - ms.recognized`；
+    - `gained_pool<=0.002 and acc>0` → 再等 3s 读一次；仍无 → 失败分支：`fail_streak+=1,total_fail+=1`，warn 日志，`used` 里的视频加入 `bad_res`；`fail_streak>=3` → block 该模块并清零；`total_fail>=10` → error 结束；若 `not used` 也会 block；
+    - 成功（`gained_pool>0.002`）：`measured = clamp(acc/gained_pool, 900, 10800)`；`abs(measured-old) > old*0.06` → 直接 `sec_per_unit=round(measured,1)`，日志 `已校准节奏：每 1 学时约需观看 …`；否则 `0.55*old + 0.45*measured`；`fail_streak=0`；日志 `学时核对：…（本次 +x）` 与完整进度行（`_log_progress`）；
+    - `snap.complete` → `completed`（日志“★ 全部 … 学时已认定完成！”）。
+- **`_watch(page, target_advance, res)`**：`rate=PLAY_RATE(1.0)`、`mute=settings.mute`；每轮：停止检查 → 用户暂停（`pause_event`）→ `_pause_video`、`_set_status("已暂停")`、日志、等待恢复（重启 `last_t/last_move/last_status_adv`）→ 点弹窗「我知道了/知道了」（`modal_only=True`，点后等 0.4s）→ `STATE_JS` → `has=False` 等 22s 判 `no_video` → `flags.login` → 返回 login；`abnormal` 仅 warn（每轮会重复记，可忽略）；`ended` 或 `t>=d-0.35 且未暂停` → 计入末段增量 → 暂停 → 等 1.2s → 返回 `ended`；播放中：合法 `delta`（`<= rate*dt*1.9+3.5`）才计入 `advance`，否则视为拖动/续播跳变不计；`last_t=t,last_time=now`；`advance>=1.0` 且（首刷或 `advance-last_status_adv>=3.0`）→ `_set_status(f"播放中：{title14} 已看 {fmt(advance)} / 目标 {fmt(target)}")`；`ENFORCE_JS(rate,mute)`；`advance>=target` → 暂停、等 1.2s → `done`；暂停态每 2.2s `PLAY_JS(big=not played_since_resume)`；看门狗 paused 75s / playing 80s → `stalled`；总超时 → `timeout`；每轮 `wait_for_timeout(650)`。
+- `_wait_video_ready(page, 28)`：循环 `_dismiss_tip_modal` → `STATE_JS`：`flags.login` → login；`has && d>1 && ready>=1` → ok；每 0.5s；超时后再查 flags → login/locked/timeout。
+- `_open_study`：goto 学习页 URL → `_wait(1.6)` → 非 `basic` 且未登录 → login；URL 含 `courseDetail` → ok；否则尝试点「开始学习/继续学习」并跟踪新标签（bring_to_front、等 0.6×10 看 URL）；flags 判 login/locked；否则 `redirect`。`_handle_enroll` 点「立即报名」→ 等 2.5s → 弹窗点 确定/确认/立即报名 → 等 2.5s → 关闭 wenjuan 新标签。
+- 日志级别：引擎自己写 `[HH:MM:SS] [level] msg` 到 `_log_fp` 并回调界面；`run()` 末尾 finally `_cleanup`（关 context、关日志）→ 若 stop_event 且非 completed/error → 结果改 `stopped`、状态“已停止”。
+
+### 8. 已修问题清单（避免回退）
+
+1. `_study_loop` 引用未定义 `rate`（原为 `_watch` 局部）→ 改常量 `PLAY_RATE`。
+2. 平台反倍速：原设置 2.0x → 删除倍速设置项，固定 1.0x（`config.py` 不再有 `speed`）。
+3. `normalize_map({})` 曾返回 None → 新账号空进度被当“解析失败/未登录”死等 → 空 `{}`/`[]`/null（响应码正常时）返回 `{}`；错误码仍 None。
+4. Tk 布局：状态栏被日志卡片挤出窗口 → 状态栏先 `pack(side="bottom")` 再建 body；`🎉` 显示为方框 → 改 `★/✓/▶`（`_watch` 日志等）；日志 `Text height=7`；默认窗口 1000×880。
+5. `_poll` 被直接调用时叠加 `after` 定时器、销毁后报 `invalid command name ..._poll` → 单 `_poll_after_id`、`<Destroy>` 绑定取消、`_destroyed` 守卫；测试里静默。
+6. 检测与开始并发 → `_detecting` 标志 + 按钮开关；`_on_start` 先 `parse_train_url` 校验，非法网址仅记日志/状态不建线程；`_on_detect` 拒绝在运行/检测中重复触发。
+7. `_detect_job` 刷新传 `auto_switch=False`（已选专题不再二次探测切换）。
+8. 单门课程 relative_info/fulls 失败曾拖垮整个专题 → 逐课 try/except + warn，保留课程（0 视频）；active 为空、全部课程 0 视频 → `DiscoverError`，不写空缓存。
+9. 课程 `status` 过滤过严（只认 1）→ 只排除 `0/"0"/False`。
+10. 界面复用旧快照只比长度 → 比 key 列表（+ short_name）。
+11. `_wait_for_login` 用户全关浏览器后死循环 → `_active_page()` 返回 None 时结束等待并 warn。
+12. 日志落盘：专题解析日志曾只在界面显示 → `settings["log_path"]` 贯穿 `_on_start → _run_job dlog/检测 dlog` 与引擎 `run()` 追加写同一 `run_*.log`；检测写 `detect_*.log`；`_closing` 时 `_handle_finished` 不弹框（`messagebox` 之前会卡住关闭）。
+13. 手动登录文案明确：界面说明/日志写明“账号、密码、勾选协议、滑块验证全部由你手动操作，程序只检测登录态、不代替登录”。
+14. `load_cached_meta`/`_read_cache` 对缓存目录异常容错（返回 None/{}，不炸启动）。
+15. 自动探测慢/无反馈 → `find_latest_training` 逐候选打 info 日志、`probe_training` timeout=4s/retries=1。
+16. `discover` 单课失败隔离 + `test_empty_active_courses_raises` 等回归用例。
+17. **断点续学 / 每年模块变化的本地记忆**：原先只有单个 `数据/最近进度.json`（换年覆盖旧记录，界面只在启动时读一次，切换回旧专题看不到记录）；现改为 `core/smartedu/state.py` → `数据/暑期研修/进度/{short}.json` 按专题分文件保存进度快照+实测校准节奏；`_handle_meta` 切换专题时用 `_restore_snapshot_for` 载入该专题自己的记忆并写日志「已载入本专题上次保存的本地进度」；结构不一致（模块 key 变了）自动忽略旧快照不混用；引擎 `_emit` 也写快照（控制台/tools 运行同样记住），`_study_loop` 开头 `state.load_calibration` 沿用上次节奏并在校准后 `state.save_calibration` 回写；快照与校准写同一文件经 `RLock` 读改写互不覆盖；日志「检测到全部 … 学时」「★ 全部 … 学时」改为读 `meta.total_cap`（不再写死 10，适配学年总学时变化）。
+
+### 9. 适配指南（平台改版时改哪里）
+
+| 变化 | 改法 |
+|---|---|
+| 某年换网址、短名仍形如 `xxxx` | 不改代码：界面粘新网址，或点「检测最新专题」，或旧地址 403 自动切换 |
+| 年度短名规律变了（不再 `{年}jjsqpx`） | `core/discover.py` 顶部 `SHORT_NAME_PATTERNS` 加模式（`{year}` 占位）；主页域名变了改 `TRAIN_URL_TMPL` |
+| 静态数据路径/字段变了 | 只改 `core/discover.py`：`_fetch_raw`（接口路径）、`build_meta_dict`（字段名：train/train_phase_list/course 字段/activity_resources 字段）。用浏览器抓包或自写脚本对照；`core/smartedu/seed_data.json`/缓存结构即目标格式|
+| 平台新增非视频学习项 | `build_meta_dict.collect_resources` 只收 `resource_type=="video"`；其它类型若将来计学时需扩展引擎（`_watch` 只能播 video） |
+| 学习提示弹窗按钮文案/容器变了 | `core/engine.py`：`_watch` 里的 `["我知道了","知道了"]`、`_dismiss_tip_modal` 默认 `("我知道了","知道了")`；容器选择器在 `CLICK_TEXT_JS` 的 `[".ant-modal", ".ant-modal-root", ".fish-modal", "div[role=\"dialog\"]", ".el-dialog", ".el-message-box", ".layui-layer"]`。用界面日志/截图或自写 JS 扫描现场（列出弹窗 txt 与按钮文案）|
+| 进度接口变了 | `core/progress.py: normalize_map`（字段名/包装层）；DOM 兜底 `engine._dom_progress_map` + `DOM_PROGRESS_JS`（`index-module_box_`） |
+| 登录检测误判 | `LOGIN_CHECK_JS`（host/URL/「登录」按钮判定）；`_wait_for_login` 只在 `st.logged_in && "basic.smartedu.cn" in url` 时通过 |
+| 视频页面换了播放器/时长属性 | `STATE_JS`/`PLAY_JS`/`PAUSE_JS`/`ENFORCE_JS` 依赖 `<video>` 元素（`currentTime/duration/paused/ended/readyState/playbackRate/muted/seeking`）；`_PICK_VIDEO` 选可见面积最大 video |
+| 每学时对应观看时长变化 | `sec_per_unit` 初始取本地记忆（`state.load_calibration(short)`），无记忆默认 2700（`_study_loop`），运行中按实测校准（900~10800，变化>6% 直接采用，否则 0.55/0.45 平滑）并存回；`period_conversion_ratio` 来自 train 数据，可把默认初值改为它 |
+| 打包 exe（当前未做，用户要求不打包） | 见 §12 |
+
+### 10. 测试清单（62 用例，`python -m unittest discover -s tests -p "test_*.py"`，~30s）
+
+- `tests/smartedu/test_progress.py`（13）：`MetaTest`（模块与 cap、资源完整性、`ti_from`、阶段子课 ti、`course_by_id`）；`NormalizeTest`（各包装/列表变体、空数据 0 学时、非法/错误码）；`EvaluateTest`（截图场景 10/10 已学习 17.86 → complete；全新账号；独立课程封顶；阶段池与 cap；边界 0.005）。
+- `tests/smartedu/test_state.py`（5）：本地断点记忆——快照保存/还原与文件位置 `数据/进度/{short}.json`；按专题隔离（2099 与 2026 各自文件、互不混用、校准各自独立）；快照与校准写同一文件互不覆盖；校准夹取 900~10800/非法忽略/坏 JSON 容错；模块结构 key 不一致或短名不符拒用旧快照。
+- `tests/smartedu/test_discover.py`（22）：`ParseTrainUrlTest`；`BuildMetaDictTest`（**与内置种子逐条一致 841 视频** 用 `tests/fixtures`；合成 2099 年；study_time 回退 duration）；`ResolveMetaTest`（联网→缓存→离线；过期刷新/旧缓存兜底；失败抛错；单课失败隔离；全视频失败不缓存；空课程报错；旧地址 403 自动切换并缓存）；`LatestTrainingTest`；`ConfigTrainUrlTest`。
+- 原独立版 `test_ui_smoke.py`（13）随旧界面移除；统一界面由 `tests/test_unified.py` 覆盖：三模块配置读写/默认网址、`LearningEngine._detect_site` 按模块分流、`App` 模块切换（网址记忆/学习模式显隐/检测按钮/设置收集）。
+- `tests/smartedu/test_engine_mock.py`（9，需本机 Edge/Chrome，否则 class skip）：`WatchTest`（到点 done、advance≈target、倍速惩罚=0、被暂停自动恢复、自然 ended、实时状态“已看/目标”）；`MiscTest`（学习页 URL、DOM 卡片解析）；`LoopTest`（截图场景已完成不打开视频；部分完成只补缺口；全新账号完成 5 模块且总量≈10×2700×1.03；**校准沿用与回写**：预置 1800 秒/学时 → 首段计划 927 秒，入账后回写 2700 并保存快照；state 写入临时目录不碰真实数据）。
+- 模拟/测试约定：`BrowserCase` 无头启动 Edge/Chrome（msedge→chrome→内置）；`MockPlatform` 本地 HTTP 线程服务 `/training` 与 `courses_period`（`credit` 记账）；`FastEngine._watch` 瞬间按 2700s/学时记入 `credit`；视频页用 `Object.defineProperty` 在真实 `<video>` 实例上模拟时间轴与 >1.2x 反倍速；`LoopTest` 把 `core.smartedu.paths.data_dir` 指到临时目录。
+
+### 11. 已知限制 / 未验证项 / 下一步
+
+1. **未线上验证（首要）**：真实「未学满账号」的学时入账与自动校准闭环。首次拿到这样的账号：用统一界面（选「暑期研修」）跑，检查 `数据/暑期研修/日志/smartedu_*.log`：是否出现 `学时核对：…（本次 +x）`、`已校准节奏：每 1 学时约需观看 …`、`本段结束（+…，累计 …）`、以及模块完成后进度行；若平台未入账，连续 3 次会跳过该模块（`连续多次未计入学时，暂时跳过该模块`），连续 10 次整体报错。
+2. 若真实学习页出现**未被识别的新弹窗**：`_watch`/`_wait_video_ready` 日志不会报“关闭提示弹窗”，可能表现为长时间不动 → 看界面日志或自写脚本扫描现场弹窗的文本/按钮，把按钮文案与容器 class 补进 `core/smartedu/engine.py`（`CLICK_TEXT_JS` 选择器、两处文案元组、必要时 `_dismiss_tip_modal`）。
+3. 自动探测只认 `{year}jjsqpx` 规律；规律变化需改 `SHORT_NAME_PATTERNS` 或直接粘网址。
+4. 只播 `resource_type=="video"`；非视频资源（文档/测验）不计入学时也不处理。
+5. `tests/fixtures/` 6.2MB 为真实快照：删掉会让 `test_build_matches_bundled_seed` 失败（先改测试再删）。
+6. 缓存写入非原子（`write_text`）；中断可能留下坏 JSON，`_read_cache` 已容错为无缓存（会重取）。
+7. `数据/浏览器资料` ~100MB 且与设备/系统账号绑定，不跨机拷贝；`config.json` 不含账号密码。
+8. 登录动作（协议、滑块、验证码）全部依赖用户；原生 JS alert/confirm 会被自动 accept（登录页若弹出“请勾选协议”等原生提示会被自动关闭但不会替用户勾选）。
+9. `_watch` 中 `abnormal` 页面提示每轮都会写 warn（频率 0.65s），若真遇到可加去重节流——不影响功能，暂未改。
+10. 潜在小优化（不急）：`sec_per_unit` 初值可读取 `meta.period_conversion_ratio`；`开始学习` 在检测日志写完后（检测结束）自动接着跑，目前需要再点一次。
+
+### 12. 打包说明（当前未做；用户明确要求不打包 exe）
+
+如将来要打成单文件 exe：
+- 在项目根建 `hooks/hook-playwright.py`：`hiddenimports = collect_submodules('playwright')`、`datas = collect_data_files('playwright', include_py_files=True)`；customtkinter 需 `collect_data_files('customtkinter')`；
+- PyInstaller spec（入口统一 `main.py`）：`datas=[('core/smartedu/seed_data.json','core/smartedu')]`、`hiddenimports=['playwright.sync_api','playwright._impl._connection','playwright._impl._driver','customtkinter']`、`excludes=['numpy','pandas','matplotlib','scipy','cv2','torch',…]`；`EXE(..., name='继续教育自动学习工具', console=False)`（onefile）；
+- `core/smartedu/paths.py:bundle_dir()` 已兼容 `sys._MEIPASS`（`meta.seed_path()` 读 `_MEIPASS/core/smartedu/seed_data.json`）；`数据/` 在 exe 同级目录；仍不内置浏览器（用系统 Edge/Chrome）；
+- 打包前必跑 `tests/logic_test.py`、`tests/test_unified.py`、`python -m unittest discover -s tests/smartedu -p "test_*.py"`；打包后需在干净机器实测「启动→选模块→手动登录→读进度」。
+- 历史经验（2026-12-22 曾起草后按用户要求删除）：PyInstaller 6.x + license 正常；体积约 ~100MB+（playwright driver 占大头）。
+
+### 13. 关键常量与数据文件索引
+
+- 用途声明：`core/__init__.py: DISCLAIMER = "仅供学习交流"`（主标题 `head_title`、窗口标题 `root.title`、`_handle_meta` 改标题时均保留；UI 测试 `test_initial_state` 断言）
+- 播放速度 `core/engine.py: PLAY_RATE = 1.0`
+- 缓存/CDN/命名 `core/discover.py: CACHE_TTL = 6*3600`、`SFILE_HOSTS`、`TRAIN_URL_TMPL = "https://basic.smartedu.cn/training/{short}"`、`SHORT_NAME_PATTERNS = ("{year}jjsqpx",)`
+- 默认网址/设置 `core/config.py: DEFAULT_TRAIN_URL`、`DEFAULT_SETTINGS`（`browser, buffer, mute, train_url`）
+- 认定/快照 `core/progress.py: complete = recognized >= cap-0.005`；`Snapshot.complete` 非空且全完成
+- 选片 `core/engine.py: planned = max(40, need*sec_per_unit*1.03)`、`remaining = d-t0-0.8`、`want=min(remaining, planned-acc)`、`want<5` 停
+- 断点记忆 `core/smartedu/state.py`：`数据/暑期研修/进度/{short}.json`；`SEC_PER_UNIT_DEFAULT=2700`、夹取 `900~10800`、保留 1 位；`RLock` 读改写；快照还原校验 `short_name` + 模块 key 列表一致
+- 校准 `sec_per_unit` 初值来自 `state.load_calibration(short)` 否则 2700，夹 900~10800，阈值 6%，平滑 0.55/0.45，回写 `state.save_calibration`；失败 fail_streak 3 封模块、total_fail 10 报错
+- 看门狗 `_watch`：暂停态 75s、播放态 80s → stalled；超时 `(target/1.0)*1.9+240`；轮询 650ms
+- 学习提示按钮文案 `["我知道了","知道了"]`（`_watch`、`_dismiss_tip_modal`）
+- 进度接口匹配 `"courses_period/actions/list"`；DOM 兜底 `index-module_box_`；`已学习` 数值正则
+- 文件：`数据/config.json`（统一设置，含 `module/url_smartedu/buffer/mute`）、`数据/暑期研修/cache/meta_{short}.json`、`数据/暑期研修/进度/{short}.json`（断点记忆）、`数据/暑期研修/日志/smartedu_*.log`、`数据/暑期研修/浏览器资料/`
+- 关键常量：`CACHE_TTL=21600`、超时候选 `probe_training timeout=4s`、`_wait_video_ready 28s`、`_read_progress 26s`、`_goto_training 后等 2.5s`、`_on_dialog` 自动确认
+
+### 14. 交接检查清单
+
+- [x] 源码、测试、夹具、`README.md`、技术记忆、requirements 均在统一工程 `继续教育自动学习工具/`（`core/smartedu/` 为暑期研修核心）。
+- [x] 已删 `_probe/`、`数据/`、`__pycache__/`；`数据/` 运行时自建。
+- [x] `python -m unittest discover -s tests/smartedu -p "test_*.py"` → **49 tests OK**（progress 13 + state 5 + discover 22 + engine_mock 9）；根级 `logic_test.py`、`test_unified.py`、`e2e_test.py`、`e2e_qlteacher_test.py` 全过。
+- [x] 统一工程源码、测试与文档已整备（git 已提交）。
+- [ ] 新电脑第一次运行：`pip install -r requirements.txt` → `python main.py` → 选「暑期研修」→ Edge 手动登录（协议 + 滑块）→ 看 `数据/暑期研修/日志/smartedu_*.log`。
+- [ ] 用未学满账号跑一次真实闭环，把 §11.1 的日志证据补到本文件。

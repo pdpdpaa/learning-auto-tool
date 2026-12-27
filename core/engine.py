@@ -8,6 +8,7 @@
 - 进度落盘，支持断点续学与重复运行不重复统计。
 """
 import asyncio
+import math
 import hashlib
 import re
 import time
@@ -525,6 +526,55 @@ def _url_key(u: str) -> str:
     return re.sub(r"#.*$", "", (u or "").rstrip("/")).lower()
 
 
+# ---------- 断网检测（突然断网时等待恢复，而不是误报错/误判完成） ----------
+_NET_ERR_HINTS = (
+    "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED",
+    "ERR_CONNECTION", "ERR_NETWORK", "ERR_TIMED_OUT", "ERR_PROXY", "ERR_ADDRESS_UNREACHABLE",
+    "ERR_SOCKET", "ERR_EMPTY_RESPONSE", "ERR_TUNNEL", "net::ERR", "NS_ERROR_",
+    "getaddrinfo", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH",
+    "NetworkError", "Failed to fetch", "network error", "socket hang up",
+    "目标计算机积极拒绝", "因为目标计算机积极拒绝",
+)
+
+
+def is_net_error(err) -> bool:
+    """异常/报错文本是否属于「网络不通 / 连接被断开 / 超时」这类可恢复的网络错误。"""
+    try:
+        s = str(err or "")
+    except Exception:
+        return False
+    sl = s.lower()
+    return any((h.lower() in sl) for h in _NET_ERR_HINTS)
+
+
+def _probe_hosts(url: str = ""):
+    hosts = []
+    try:
+        h = urlparse(normalize_url(url or "")).hostname
+        if h:
+            hosts += [(h, 443), (h, 80)]
+    except Exception:
+        pass
+    hosts += [("223.5.5.5", 443), ("119.29.29.29", 443), ("www.baidu.com", 443)]
+    return hosts
+
+
+def network_online(url: str = "", timeout: float = 3.0) -> bool:
+    """判断当前能否联网：先探测目标网站，再探测公共 DNS / 百度（任一可连即视为在线）。"""
+    import socket
+    for h, port in _probe_hosts(url):
+        try:
+            s = socket.create_connection((h, port), timeout=timeout)
+            try:
+                s.close()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            continue
+    return False
+
+
 # ============================================================
 # 引擎
 # ============================================================
@@ -538,7 +588,8 @@ class LearningEngine:
         self._log_cb = on_log or (lambda level, msg: None)
         self._status_cb = on_status or (lambda text: None)
         self._stats_cb = on_stats or (lambda counts: None)
-        self._progress_cb = on_progress or (lambda pct: None)
+        self._progress_cb = on_progress or (lambda info: None)
+        self._last_progress_sig = None
 
         self.store = ProgressStore(self.url)
         # 控制标志：GUI 线程直接调用 request_stop() / set_paused()
@@ -593,9 +644,79 @@ class LearningEngine:
             except Exception:
                 pass
 
-    def _emit_stats(self):
+    def _effective_stats(self) -> dict:
+        """统计卡与完成日志统一使用的有效计数：
+        站点适配器上报的总数/已完成课程/测验优先（包含平台上早已学完、本次无需再学的部分），
+        其余（已看课时等）用本地进度标记计数。"""
         try:
-            self._stats_cb(self.store.counts())
+            counts = dict(self.store.counts())
+        except Exception:
+            counts = {}
+        ov = dict(getattr(self, "_stats_override", None) or {})
+
+        def _n(v):
+            try:
+                return max(0, int(v or 0))
+            except Exception:
+                return 0
+
+        video = _n(counts.get("video", 0))
+        quiz = _n(ov["quiz"]) if ov.get("quiz") is not None else _n(counts.get("quiz", 0))
+        if ov.get("total") is not None:
+            total = _n(ov.get("total"))
+        else:
+            total = video + _n(counts.get("course", 0)) + quiz
+        course = _n(ov["course"]) if ov.get("course") is not None else _n(counts.get("course", 0))
+        if total and course > total:
+            total = course
+        counts["total"] = total
+        counts["course"] = course
+        counts["remaining"] = max(0, total - course)
+        counts["quiz"] = quiz
+        counts["video"] = video
+        return counts
+
+    def _emit_stats(self):
+        """上报界面统计卡：总课程数量 / 已完成课程 / 剩余课程 / 测试题。
+        站点适配器可用 report_stats() 指定「总课程数量 / 已完成课程」；否则按本地完成计数推算。"""
+        try:
+            self._stats_cb(self._effective_stats())
+        except Exception:
+            pass
+
+    def report_stats(self, total=None, course=None, quiz=None):
+        """站点适配器上报统计卡数据（总课程数量 / 已完成课程 / 测试题）；剩余课程自动算。"""
+        ov = dict(getattr(self, "_stats_override", None) or {})
+        for k, v in (("total", total), ("course", course), ("quiz", quiz)):
+            if v is not None:
+                try:
+                    ov[k] = max(0, int(v))
+                except Exception:
+                    pass
+        self._stats_override = ov
+        self._emit_stats()
+
+    def report_progress(self, percent, detail: str = "", done: bool = False):
+        """上报学习进度（0~100），供界面进度条实时显示。
+        仅当百分比/说明/完成标记变化时才回调，避免重复消息刷屏。"""
+        try:
+            value = float(percent)
+            if not math.isfinite(value):
+                return
+            p = round(max(0.0, min(100.0, value)), 2)
+        except Exception:
+            return
+        detail = str(detail or "")
+        sig = (p, detail, bool(done))
+        if sig == self._last_progress_sig:
+            return
+        self._last_progress_sig = sig
+        try:
+            self.store.set_last_progress(p, detail, bool(done))  # 重新打开软件时进度条恢复到上次位置
+        except Exception:
+            pass
+        try:
+            self._progress_cb({"percent": p, "detail": detail, "done": bool(done)})
         except Exception:
             pass
 
@@ -633,6 +754,76 @@ class LearningEngine:
         if announced:
             self._set_status("运行中")
 
+    # ---------- 断网等待 / 断点回显 ----------
+    async def _network_ok(self) -> bool:
+        """当前是否能联网（探测失败时不要误判：异常一律当作在线，交给正常重试逻辑）。"""
+        try:
+            return await asyncio.to_thread(network_online, self.url, 3.0)
+        except Exception:
+            try:
+                return network_online(self.url, 3.0)
+            except Exception:
+                return True
+
+    async def _wait_network(self, why: str = "") -> bool:
+        """断网时暂停推进、等网络恢复后自动继续（不误报错退出、不误判完成、不消耗重试次数）。
+        返回 False 表示期间被请求停止。"""
+        if self.stop_event is not None and self.stop_event.is_set():
+            return False
+        if await self._network_ok():
+            return True
+        extra = f"（{shorten(str(why), 60)}）" if why else ""
+        self.log("warn", f"检测到网络已断开或平台暂时连不上{extra}，已暂停推进并等待网络恢复…（已学进度不会丢失）")
+        self._set_status("网络已断开 · 等待恢复")
+        t0 = time.time()
+        last_note = 0.0
+        while not (self.stop_event is not None and self.stop_event.is_set()):
+            await asyncio.sleep(2.5)
+            if await self._network_ok():
+                self.log("success", f"网络已恢复（断开约 {int(time.time() - t0)} 秒），自动继续学习")
+                self._set_status("运行中")
+                return True
+            elapsed = time.time() - t0
+            if elapsed - last_note >= 60:
+                last_note = elapsed
+                self.log("info", f"仍在等待网络恢复…（已等待 {int(elapsed)} 秒，已学进度已保存）")
+        return False
+
+    def _log_resume_hint(self):
+        """开始运行前回显上次的断点：异常中断提示 + 上次学到哪。"""
+        try:
+            if self.store.recovered_from:
+                src = "备份（.bak）" if self.store.recovered_from == "bak" else "临时文件（.tmp）"
+                self.log("warn", f"上次本地进度文件没有写完（突然关闭/断电），已自动从{src}恢复；平台记录不受影响。")
+        except Exception:
+            pass
+        try:
+            if self.store.interrupted:
+                self.log("warn", "检测到上次学习是异常中断（软件被直接关闭/断电/崩溃，未正常收尾）；平台学习记录仍然保留，本次会自动按平台进度接着学。")
+        except Exception:
+            pass
+        try:
+            self._log_partial_hint(self.store.last_partial())
+        except Exception:
+            pass
+
+    def _log_partial_hint(self, partial):
+        try:
+            if not isinstance(partial, dict) or not partial:
+                return
+            pos = float(partial.get("pos") or 0)
+            total = float(partial.get("total") or 0)
+            if partial.get("kind") == "video":
+                if total > 0 and pos >= total * 0.98:
+                    desc = f"已看完（{fmt_duration(pos)}）"
+                else:
+                    desc = f"看到 {fmt_duration(pos)}" + (f" / 共 {fmt_duration(total)}" if total > 0 else "")
+            else:
+                desc = (f"{fmt_duration(pos)} / {fmt_duration(total)}" if total > 0 else fmt_duration(pos))
+            self.log("info", f"上次学习位置：{shorten(str(partial.get('label') or ''), 40)}（{desc}，记录于 {partial.get('at') or '?'}）；本次会从平台记录的进度接着学。")
+        except Exception:
+            pass
+
     @staticmethod
     async def _eval(frame, script: str, arg=None, default=None):
         try:
@@ -646,57 +837,99 @@ class LearningEngine:
         from . import config as cfg
         p = cfg.ensure_bank_file(self.settings)
         self._bank_path = p
-        self._bank = quiz.load_bank(p)
+        local = quiz.load_bank(p)
+        # 公共题库（随更新包下发到 资源/题库_公共.json）：本地题库匹配不到时兜底，答案有误时靠更新修正
+        shared = []
+        try:
+            sp = cfg.shared_bank_path()
+            if sp.exists():
+                shared = quiz.load_bank(sp)
+        except Exception:
+            shared = []
+        self._bank = local + shared
         if self._bank:
-            self.log("info", f"已加载题库：{p.name}（{len(self._bank)} 条）")
+            extra = f"；另含公共题库 {len(shared)} 条（随更新下发）" if shared else ""
+            self.log("info", f"已加载题库：{p.name}（本地 {len(local)} 条{extra}，共 {len(self._bank)} 条）")
         else:
             if p.exists():
                 self.log("warn", f"题库为空或格式有误：{p}（可从「编辑题库」查看格式）")
 
     # ---------- 浏览器/页面 ----------
     async def run(self):
+        # 每次启动创建新引擎；不能清掉 UI 在工作线程调度前已发出的停止或暂停。
+        if self.stop_event.is_set():
+            if self.runlog is not None:
+                self.runlog.close()
+            self._set_status("已停止")
+            return
         from playwright.async_api import async_playwright
 
-        self.stop_event.clear()
-        self.pause_event.clear()
-
         self._set_status("运行中")
+        self._log_resume_hint()  # 上次异常中断提示 + 上次学到哪（在清空 partial 之前读）
         self.store.set_status("running")
         self._emit_stats()
         self._load_bank()
         self.log("info", "程序已启动（仅供学习交流）")
-        self.log("info", f"{APP_TITLE} v{__version__}｜目标网址：{self.url}")
+        self.log("info", f"{APP_TITLE} {__version__}｜目标网址：{self.url}")
         self.log("info", f"运行参数：浏览器={self.settings.get('browser', '自动选择')}，倍速={self.settings.get('playback_rate', 1.0)}×，"
                         f"静音={bool(self.settings.get('mute', True))}，自动测验={bool(self.settings.get('auto_quiz', True))}，"
-                        f"学习模式={'极速模式' if self.settings.get('fast_finish', True) else '正常模式（按时间原速）'}，"
+                        f"学习模式={'极速模式' if self.settings.get('fast_finish', False) else '正常模式（按时间原速）'}，"
                         f"登录方式={self.settings.get('login_mode', '手动登录（推荐·最通用）')}，"
-                        f"监测新课={int(self.settings.get('ql_monitor_interval', 600) or 0)}秒，"
                         f"考试处理={self.settings.get('ql_exam_mode', 'auto')}")
         if self.runlog is not None and self.runlog.path:
             self.log("info", f"运行日志文件：{self.runlog.relpath()}")
 
         failed = False
         try:
-            async with async_playwright() as pw:
-                self._pw = pw
-                ok = await self._open_browser()
-                if not ok:
+            pw = None
+            last_err = None
+            for attempt in range(2):  # Playwright 驱动偶发首次启动即断开（环境/占用），重试一次
+                if self.stop_event.is_set():
+                    return
+                try:
+                    cm = async_playwright()
+                    pw = await cm.start()
+                    break
+                except Exception as e:
+                    last_err = e
+                    pw = None
+                    if attempt == 0:
+                        self.log("warn", f"浏览器驱动启动失败，1.5 秒后重试：{type(e).__name__}: {e}")
+                        await asyncio.sleep(1.5)
+            if pw is None:
+                raise last_err or RuntimeError("Playwright 驱动启动失败")
+            self._pw = pw
+            if self.stop_event.is_set():
+                return
+            ok = await self._open_browser()
+            if not ok:
+                failed = True
+                self._set_status("出错")
+                return
+            if self.site is None:
+                # 通用流程；若运行中途识别到专用平台会返回 "site"
+                await self._main_loop()
+            if self.site is not None and not self.stop_event.is_set():
+                res = await self.site.run(self)
+                if res == "error":
                     failed = True
                     self._set_status("出错")
-                    return
-                if self.site is None:
-                    # 通用流程；若运行中途识别到专用平台会返回 "site"
-                    await self._main_loop()
-                if self.site is not None and not self.stop_event.is_set():
-                    res = await self.site.run(self)
-                    if res == "error":
-                        failed = True
-                        self._set_status("出错")
         except Exception as e:
             failed = True
             self.log("error", f"运行异常：{type(e).__name__}: {e}")
             try:
-                self.log("error", traceback.format_exc().strip().splitlines()[-1])
+                tb_text = traceback.format_exc()
+                for ln in tb_text.strip().splitlines()[-12:]:
+                    self.log("error", ln)
+                rpt = ""
+                try:
+                    from . import bugreport
+                    rpt = bugreport.write_report("学习异常", detail=f"{type(e).__name__}: {e}",
+                                                 exc_text=tb_text)
+                except Exception:
+                    rpt = ""
+                if rpt:
+                    self.log("warn", f"已保存问题记录：{rpt}（可发给作者协助排查）")
             except Exception:
                 pass
             self._set_status("出错")
@@ -710,9 +943,19 @@ class LearningEngine:
                 pass
             await self._cleanup()
             try:
-                c = self.store.counts()
-                self.log("info", f"本次结束：状态={self.store.data.get('status')}；累计完成：视频 {c['video']} · "
-                                 f"测验 {c['quiz']} · 阅读 {c['reading']} · 签到 {c['checkin']}")
+                if self._pw is not None:
+                    await self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+            try:
+                c = self._effective_stats()
+                self.log("info", f"本次结束：状态={self.store.data.get('status')}；累计完成：已看课时 {c.get('video', 0)} · "
+                                 f"已完成课程 {c.get('course', 0)} · 完成测验 {c.get('quiz', 0)}")
+                if self.store.save_error:
+                    self.log("warn", f"本地进度未保存，请检查磁盘空间和目录权限。平台进度请在网站核对：{self.store.save_error}")
+                elif self.store.data.get("status") != "completed":
+                    self.log("info", "本地进度已保存，下次开始时将重新核对平台记录。")
                 if self.runlog is not None and self.runlog.path:
                     self.log("info", f"运行日志已保存：{self.runlog.relpath()}")
             except Exception:
@@ -758,6 +1001,8 @@ class LearningEngine:
             await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             self.log("warn", f"页面加载较慢或超时（继续尝试）：{shorten(str(e), 80)}")
+            if is_net_error(e):
+                await self._wait_network(str(e))
         await asyncio.sleep(1.2)
         # 等待页面/iframe 渲染，尽早识别专用平台（通用页面最多多等约 0.8 秒）
         for i in range(6):
@@ -970,6 +1215,8 @@ class LearningEngine:
             await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             self.log("warn", f"打开页面超时：{shorten(str(e), 70)}")
+            if is_net_error(e):
+                await self._wait_network(str(e))
         await asyncio.sleep(1.5)
 
     async def _reload_page(self):
@@ -979,8 +1226,9 @@ class LearningEngine:
             return
         try:
             await page.reload(wait_until="domcontentloaded", timeout=60000)
-        except Exception:
-            pass
+        except Exception as e:
+            if is_net_error(e):
+                await self._wait_network(str(e))
         await asyncio.sleep(1.5)
 
     # ---------- 登录 ----------
@@ -1148,6 +1396,12 @@ class LearningEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if is_net_error(e):
+                    # 断网/连接被重置：等待网络恢复后自动继续，不当作失败、不误判完成
+                    if not await self._wait_network(str(e)):
+                        break
+                    idle_rounds = 0
+                    continue
                 self.log("warn", f"本轮处理异常（自动重试）：{type(e).__name__}: {shorten(str(e), 100)}")
                 await self._sleep(1.5)
                 idle_rounds += 1
@@ -1445,6 +1699,15 @@ class LearningEngine:
                 last_progress_log = now
                 self.log("info", f"视频进度 {pct}%（{fmt_duration(t)} / {fmt_duration(d) if d > 0 else '?'}）")
                 self._set_status(f"学习中 · 视频 {pct}%")
+                # 记录"看到哪"（断点）：突然关软件/断电/断网后下次能回显并续学
+                try:
+                    if d > 0:
+                        ttl = str(self.store.data.get("title") or "")
+                        if not ttl:
+                            ttl = await self._page_title(page)
+                        self.store.set_partial("video", self._video_signature(page, st), ttl, t, d)
+                except Exception:
+                    pass
 
             # 进度是否前进
             if t > last_t + 0.02:
@@ -1471,6 +1734,13 @@ class LearningEngine:
                     await asyncio.sleep(0.25)
                     await self._eval(frame, VIDEO_PLAY_JS, {"index": idx, "mute": mute, "speed": speed})
                 if stalled > 75:
+                    if not await self._network_ok():
+                        if not await self._wait_network("视频暂停、网络不通"):
+                            return "stopped"
+                        last_change = time.time()
+                        last_t = -1.0
+                        last_pause_note = 0.0
+                        continue
                     stall_retries += 1
                     if stall_retries >= 2:
                         self.log("warn", "视频长时间处于暂停且无法恢复，刷新页面重试")
@@ -1478,12 +1748,27 @@ class LearningEngine:
             else:
                 # 在播放但进度不动（缓冲/卡住）
                 if stalled > 20 and stall_retries < 5 and (now - last_pause_note >= 8):
+                    if not await self._network_ok():
+                        # 断网导致视频缓冲停住：等网络恢复（不消耗重试次数、不刷新丢进度）
+                        if not await self._wait_network("视频缓冲、网络不通"):
+                            return "stopped"
+                        last_change = time.time()
+                        last_t = -1.0
+                        last_pause_note = 0.0
+                        continue
                     stall_retries += 1
                     last_pause_note = now
                     self._set_status(f"学习中 · 视频 {pct}%")
                     self.log("info", f"视频缓冲/卡顿中（已停 {int(stalled)} 秒），继续尝试播放…")
                     await self._eval(frame, VIDEO_PLAY_JS, {"index": idx, "mute": mute, "speed": speed})
                 if stalled > 100:
+                    if not await self._network_ok():
+                        if not await self._wait_network("视频长时间无进度"):
+                            return "stopped"
+                        last_change = time.time()
+                        last_t = -1.0
+                        last_pause_note = 0.0
+                        continue
                     self.log("warn", "视频长时间无进度，刷新页面后重试")
                     return "reload"
 
@@ -1702,9 +1987,13 @@ class LearningEngine:
         return False
 
     async def _finish_completed(self):
+        try:
+            self.store.clear_partial()
+        except Exception:
+            pass
         self.store.set_status("completed")
         self._emit_stats()
         self.log("success", "🎉 检测到课程已全部完成！")
-        n = self.store.counts()
-        self.log("success", f"累计完成：视频 {n['video']} · 测验 {n['quiz']} · 阅读 {n['reading']} · 签到 {n['checkin']}")
+        n = self._effective_stats()
+        self.log("success", f"累计完成：已看课时 {n.get('video', 0)} · 已完成课程 {n.get('course', 0)} · 完成测验 {n.get('quiz', 0)}")
         self._set_status("已完成")

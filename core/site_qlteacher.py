@@ -19,7 +19,6 @@
 页面结构或文案变化时，优先改 数据/rules.json → qlteacher 或本文件顶部的常量。
 """
 import asyncio
-import json
 import re
 import time
 from urllib.parse import parse_qs, quote, urlparse
@@ -32,7 +31,7 @@ DEFAULT_CFG = {
     "api_lessons": "/api/lesson/lessons/my?projectId={project_id}",
     "api_learning_url": "/api/lesson/learning/url?projectId={project_id}&lessonId={lesson_id}",
     "api_learning": "/api/learning",                    # 播放器接口前缀
-    "monitor": True,                                    # 全部学完后自动监测新课程
+    "monitor": False,                                   # 全部学完后自动监测新课程（已停用：课程由用户手动选好）
     "monitor_interval": 600,                            # 监测间隔（秒）
     "exam_mode": "auto",                                # auto=自动作答 / manual=人工完成
     "finished_statuses": [1, 2],                        # yxjc 课程：1 已完成 / 2 超时完成
@@ -117,6 +116,38 @@ def fmt_duration(sec) -> str:
 def short(text, n=36) -> str:
     s = re.sub(r"\s+", " ", str(text or "")).strip()
     return s if len(s) <= n else s[: max(1, n - 1)] + "…"
+
+
+def _is_net_error(e) -> bool:
+    """是否属于断网/连接被断开类错误（引擎提供时直接用引擎的实现）。"""
+    try:
+        from .engine import is_net_error
+        return bool(is_net_error(e))
+    except Exception:
+        s = str(e or "").lower()
+        return any(h in s for h in ("net::err", "err_internet_disconnected", "err_name_not_resolved",
+                                    "err_connection", "err_timed_out", "err_network", "failed to fetch"))
+
+
+async def _eng_network_ok(eng) -> bool:
+    fn = getattr(eng, "_network_ok", None)
+    if fn is None:
+        return True
+    try:
+        return bool(await fn())
+    except Exception:
+        return True
+
+
+async def _eng_wait_network(eng, why: str = "") -> bool:
+    """断网时等待网络恢复（引擎提供时）；返回 False 表示期间被请求停止。"""
+    fn = getattr(eng, "_wait_network", None)
+    if fn is None:
+        return not eng.stop_event.is_set()
+    try:
+        return bool(await fn(why))
+    except Exception:
+        return not eng.stop_event.is_set()
 
 
 def collect_lessons(payload) -> list:
@@ -320,6 +351,26 @@ def option_text(o: dict) -> str:
     return ""
 
 
+FASTDFS_BASE = "https://downloadres.qlteacher.com//"
+
+
+def is_fastdfs_path(v) -> bool:
+    """题干/选项文字是否为平台资源路径（如 2015/M00/02/16/CgAA....txt，而非真正文字）。"""
+    s = str(v or "").strip()
+    return bool(s) and ("/" in s) and s.lower().endswith((".txt", ".html", ".htm"))
+
+
+def html_to_text(s) -> str:
+    """把平台题目资源（HTML 片段，UTF-8）转成纯文字。"""
+    try:
+        import html as _html
+        t = re.sub(r"<[^>]+>", " ", str(s or ""))
+        t = _html.unescape(t)
+        return re.sub(r"\s+", " ", t).strip()
+    except Exception:
+        return str(s or "").strip()
+
+
 def normalize_question(it: dict) -> dict:
     opts = it.get("options") or []
     if not isinstance(opts, list):
@@ -380,12 +431,25 @@ def video_question_groups(detail) -> dict:
 
 
 def pick_question_key(groups: dict, t: float, done_keys=()):
-    """按当前视频时间 t 选出正在等待作答的那组弹题（workDuration <= t 且尚未答过）。"""
-    cand = sorted([k for k in groups.keys() if _int(k, 0) <= _num(t, 0) + 1.5], key=lambda x: _int(x, 0))
-    for k in cand:
-        if k not in done_keys:
-            return k
-    return None
+    """按当前视频时间 t 选出弹窗正在显示的那组弹题（workDuration 与 t 最接近且尚未答过）。
+
+    平台前端只在视频时间 t 恰好等于 workDuration 时弹出该组题并立即暂停视频
+    （t = ceil(currentTime)，故暂停时刻与 workDuration 相差不超过 1 秒，这里留 ±1.6s 容差）。
+    不能取「最早一组已到时间但没答过的题」：用户/程序拖动进度或前面某组没弹出时，
+    会把旧的题当成当前弹窗的题来作答（实测判断题弹窗曾被当成前面多选题作答而失败）。
+    """
+    if not groups:
+        return None
+    done = done_keys or ()
+    avail = [k for k in groups.keys() if k not in done]
+    if not avail:
+        return None
+    tv = _num(t, 0)
+    near = [(abs(_int(k, 0) - tv), -_int(k, 0), k) for k in avail if abs(_int(k, 0) - tv) <= 1.6]
+    if not near:
+        return None
+    near.sort(key=lambda x: (x[0], x[1]))
+    return near[0][2]
 
 
 def build_video_question_answers(questions: list, attempt: int = 0) -> list:
@@ -671,6 +735,23 @@ VIDEO_DRIVE_JS = r"""(args) => {
           rs: Number(v.readyState || 0), rate: Number(v.playbackRate || 1), changed: changed};
 }"""
 
+SEEK_TO_JS = r"""(args) => {
+  const vids = Array.from(document.querySelectorAll('video'));
+  if (!vids.length) return {ok: false, reason: 'no_video'};
+  let v = null, best = -1;
+  for (const x of vids) {
+    const r = x.getBoundingClientRect();
+    const a = Math.max(1, r.width * r.height);
+    if (a > best) { best = a; v = x; }
+  }
+  if (!v) return {ok: false, reason: 'no_video'};
+  const d = (typeof v.duration === 'number' && isFinite(v.duration)) ? v.duration : 0;
+  const pos = Number(args.pos || 0);
+  if (!d || !(pos > 0) || pos >= d - 2) return {ok: false, reason: 'bad_target', t: v.currentTime || 0, d: d};
+  try { v.currentTime = pos; } catch (e) { return {ok: false, reason: String(e)}; }
+  return {ok: true, t: Number(v.currentTime || 0), d: d};
+}"""
+
 ANSWER_VIDEO_QUESTION_JS = r"""(args) => {
   const root = document.querySelector('app-learning-video-question');
   if (!root) return {ok: false, reason: 'no_question'};
@@ -678,12 +759,12 @@ ANSWER_VIDEO_QUESTION_JS = r"""(args) => {
   const answers = args.answers || [];
   let clicked = 0;
   items.forEach((li, qi) => {
-    const want = (answers[qi] || []).map(Number);
     let labels = Array.from(li.querySelectorAll('label')).filter(l => {
       const p = l.parentElement && l.parentElement.closest ? l.parentElement.closest('label') : null;
       return !p;
     });
     if (!labels.length) labels = Array.from(li.querySelectorAll('.ant-radio-wrapper, .ant-checkbox-wrapper'));
+    const want = (answers[qi] || []).map(Number).filter(i => i >= 0 && i < labels.length);
     labels.forEach((lab, oi) => {
       const inp = lab.querySelector("input[type='radio'], input[type='checkbox']");
       const checked = inp ? !!inp.checked : lab.classList.contains('ant-checkbox-checked') || lab.classList.contains('ant-radio-checked');
@@ -774,13 +855,27 @@ _DOM_EXAM_FN = r"""
     }
     return out.map(gs => {
       const items = gs.map(l => ({lab: l, inp: l.querySelector("input[type='radio'], input[type='checkbox']") || l.querySelector('input')}));
-      const holder = gs[0].parentElement || root;
+      // 题干通常在题目 <li> 的头部（如 li > div.d-flex > strong(题型) + div(题干)），
+      // 选项 label 的父级只是选项容器，拿它取不到题干，所以优先用包含全部选项的 <li> 作题目容器
+      let holder = gs[0].parentElement || root;
+      try {
+        const li = gs[0].closest ? gs[0].closest('li') : null;
+        if (li && li !== root && li.contains(gs[0]) && gs.every(l => li.contains(l))) holder = li;
+      } catch (e) {}
       let stem = __clean(holder.innerText || '');
+      // 去掉题型标签（strong 里的 "1、 【多选题】" 之类）
+      for (const s of Array.from(holder.querySelectorAll('strong'))) {
+        if (gs.some(l => l.contains(s))) continue;
+        const t = __clean(s.innerText || '');
+        if (t && t.length <= 30 && /【|题|单选|多选|判断|填空/.test(t)) stem = stem.replace(t, ' ');
+      }
       for (const l of gs) {
         const t = __clean(l.innerText || '');
         if (t) stem = stem.replace(t, ' ');
       }
-      stem = __clean(stem).replace(/^第?\s*\d+\s*[题\.、．\)）]\s*/, '').slice(0, 300);
+      stem = __clean(stem).replace(/^第?\s*\d+\s*[题\.、．\)）]\s*/, '');
+      // 已完成/已公布答案的页面会在题干后带「【正确答案】:A,B」等，去掉
+      stem = __clean(stem.replace(/【正确答案】[\s\S]*$/, '')).slice(0, 300);
       const multi = items.some(x => x.inp && String(x.inp.type).toLowerCase() === 'checkbox');
       return {stem: stem, multi: multi, items: items};
     });
@@ -788,6 +883,7 @@ _DOM_EXAM_FN = r"""
   const __optText = (lab) => {
     let t = __clean(lab.innerText || '');
     t = t.replace(/^[A-Ha-h]\s*[\.、．:：\)）]\s*/, '');
+    t = t.replace(/^[A-Ha-h]\s+/, '');
     return t.slice(0, 200);
   };
 """
@@ -875,6 +971,63 @@ class QlteacherSite:
         self._fetch_fail = 0
         self._video_clicked = {}
         self._lesson_fail = {}
+        self._proj = {}            # {"total": 项目课程总数, "done": 已完成课程数}
+        self._lesson_ctx = {}      # 当前课程/活动进度上下文（界面进度条）
+
+    # ---------------- 学习进度上报（界面进度条） ----------------
+    @staticmethod
+    def _clamp_pct(value) -> float:
+        try:
+            v = float(value)
+        except Exception:
+            return 0.0
+        return max(0.0, min(100.0, v))
+
+    def _report_progress(self, eng, percent, detail, done=False):
+        try:
+            eng.report_progress(percent, detail, done=done)
+        except Exception:
+            pass
+
+    def _emit_progress(self, eng, sub_pct=None):
+        """按「项目已完成课程数 + 当前课程内部活动进度」折算整体进度上报界面。
+        当前课程进度 = (已完成活动数 + 当前活动进度) / 待学活动总数；
+        项目整体进度 = (项目已完成课程数 + 当前课程进度) / 项目课程总数。"""
+        proj = self._proj if isinstance(getattr(self, "_proj", None), dict) else {}
+        total_l = int(proj.get("total") or 0)
+        base_done = int(proj.get("done") or 0)
+        ctx = self._lesson_ctx if isinstance(getattr(self, "_lesson_ctx", None), dict) else {}
+        total_a = int(ctx.get("total") or 0)
+        done_a = int(ctx.get("done") or 0)
+        sub = self._clamp_pct(sub_pct)
+        course_frac = 0.0
+        if total_a > 0:
+            course_frac = min(1.0, (min(done_a, total_a) + sub / 100.0) / total_a)
+        if total_l > 0:
+            overall = min(1.0, (base_done + course_frac) / total_l) * 100.0
+        elif total_a > 0:
+            overall = course_frac * 100.0
+        else:
+            return
+        # 统计卡：总课程数量 / 已完成课程 / 剩余课程（测试题按已完成的题/测验计）
+        try:
+            if total_l > 0:
+                eng.report_stats(total=total_l, course=min(base_done, total_l))
+        except Exception:
+            pass
+        name = short(ctx.get("name") or "", 22)
+        idx = int(ctx.get("idx") or 0)
+        if total_a > 0 and name:
+            if sub_pct is not None and done_a < total_a:
+                detail = f"当前课程《{name}》活动 {max(1, min(idx, total_a))}/{total_a} · 进度 {int(sub)}%"
+            else:
+                detail = f"当前课程《{name}》· 已完成 {min(done_a, total_a)}/{total_a} 个活动"
+        elif total_l > 0:
+            detail = f"课程清单 · 已完成 {base_done}/{total_l} 门课程"
+        else:
+            detail = ""
+        self._report_progress(eng, overall, detail,
+                              done=(total_l > 0 and base_done >= total_l and (total_a == 0 or done_a >= total_a)))
 
     # ---------------- 日志/状态小工具 ----------------
     @staticmethod
@@ -938,6 +1091,8 @@ class QlteacherSite:
             await page.goto(url, wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             self._log(eng, "warn", f"页面打开较慢（继续等待）：{short(str(e), 80)}")
+            if _is_net_error(e):
+                await _eng_wait_network(eng, str(e))
         await eng._sleep(0.8)
 
     async def _api(self, eng, page, method: str, url: str, body=None):
@@ -1124,6 +1279,52 @@ class QlteacherSite:
             return j["data"]
         return None
 
+    async def _fetch_fastdfs_text(self, req, cache: dict, path: str) -> str:
+        p = str(path or "").strip()
+        if p in cache:
+            return cache[p]
+        t = ""
+        try:
+            r = await req.get(FASTDFS_BASE + p.lstrip("/"), timeout=15000)
+            if r.ok:
+                t = html_to_text(await r.text())
+        except Exception:
+            t = ""
+        cache[p] = t
+        return t
+
+    async def _resolve_fastdfs_texts(self, eng, page, questions) -> int:
+        """题库/AI 兜底前：把仍是平台资源路径（fastdfs 如 2015/M00/...txt）的题干/选项拉成纯文字。
+
+        平台 examItems 里的 title 只是资源路径，前端再用 getTxtContent 拉成 <p>…</p> 显示；
+        这里直接从资源站取文字回填到 question["text"] / option["content"]，否则题库/AI 拿到的是一串路径。
+        """
+        try:
+            req = page.context.request
+        except Exception:
+            return 0
+        cache = {}
+        n = 0
+        for q in questions or []:
+            if not isinstance(q, dict) or q.get("right"):
+                continue
+            if is_fastdfs_path(q.get("text")):
+                t = await self._fetch_fastdfs_text(req, cache, q.get("text"))
+                if t:
+                    q["text"] = t
+                    n += 1
+            for o in (q.get("options") or []):
+                if not isinstance(o, dict):
+                    continue
+                cur = option_text(o)
+                if not is_fastdfs_path(cur):
+                    continue
+                t = await self._fetch_fastdfs_text(req, cache, cur)
+                if t:
+                    o["content"] = t
+                    n += 1
+        return n
+
     # ---------------- 主流程 ----------------
     async def run(self, eng):
         page = await eng._current_page()
@@ -1142,7 +1343,7 @@ class QlteacherSite:
         self._log(eng, "info", f"项目编号：{self.project_id}｜课程页：{short(self.url, 90)}")
         self._log(eng, "info", f"学习参数：倍速={_num(eng.settings.get('playback_rate'), 1.0):g}×，静音={bool(eng.settings.get('mute', True))}，"
                               f"考试处理={'自动作答' if str(self._opt(eng, 'ql_exam_mode', 'exam_mode', 'auto')).lower() != 'manual' else '人工完成'}，"
-                              f"自动监测={'开' if self._opt(eng, 'ql_monitor', 'monitor', True) else '关'}")
+                              f"自动监测={'开' if self._opt(eng, 'ql_monitor', 'monitor', False) else '关'}")
 
         if not await self._ensure_login(eng, page):
             return "stopped" if self._stop(eng) else "error"
@@ -1163,6 +1364,11 @@ class QlteacherSite:
 
             lessons = await self._fetch_lessons(eng, page)
             if lessons is None:
+                if not await _eng_network_ok(eng):
+                    # 断网导致读不到课程清单：等网络恢复再读，不计为失败（否则断网 1 分钟就会误报错退出）
+                    if not await _eng_wait_network(eng, "读取课程清单失败"):
+                        break
+                    continue
                 self._fetch_fail += 1
                 if self._fetch_fail >= 12:
                     self._log(eng, "error", "连续多次读取课程清单失败（项目编号可能不对、接口已改版或账号无权限），已停止")
@@ -1175,6 +1381,10 @@ class QlteacherSite:
 
             finished_statuses = self.cfg.get("finished_statuses") or [1, 2]
             todo = [l for l in lessons if lesson_need_learn(l, finished_statuses)]
+            # 界面进度条：项目课程整体进度
+            self._proj = {"total": len(lessons), "done": max(0, len(lessons) - len(todo))}
+            self._lesson_ctx = {}
+            self._emit_progress(eng)
             self._log(eng, "info", f"课程清单：共 {len(lessons)} 门，已完成 {len(lessons) - len(todo)} 门，待学 {len(todo)} 门")
             for l in lessons:
                 st = lesson_status(l)
@@ -1228,7 +1438,7 @@ class QlteacherSite:
 
     async def _monitor_wait(self, eng, page, all_done: bool = True) -> bool:
         """等待下一次检查（全部学完后的自动监测 / 有课程卡住时的等待重试）。返回 False 表示结束运行。"""
-        monitor = self._opt(eng, "ql_monitor", "monitor", True)
+        monitor = self._opt(eng, "ql_monitor", "monitor", False)
         if isinstance(monitor, str):  # 兼容 rules.json 手写成字符串
             monitor = monitor.strip().lower() not in ("0", "false", "no", "off", "关", "关闭", "")
         try:
@@ -1337,6 +1547,8 @@ class QlteacherSite:
             if course.get("finished") is True:
                 self._log(eng, "success", f"课程已无未完成活动：{short(name, 46)}")
                 self._mark_course(eng, lesson, name)
+                self._lesson_ctx = {"name": short(name, 22), "total": 1, "done": 1, "idx": 1}
+                self._emit_progress(eng, sub_pct=100.0)
                 return True
             # 课程还没被平台判定完成，但找不到可自动学习的必学活动（可能只有资源下载/作业/试看活动，或平台规则变化）。
             # 不能当成功反复进入（会死循环刷接口），返回 False 交给外层「无进展 → 等待重试 / 人工处理」。
@@ -1350,6 +1562,10 @@ class QlteacherSite:
         self._log(eng, "info", f"待学活动 {len(target)}/{len(acts)} 个：" +
                   "、".join(f"{TYPE_CN.get(k, k)}×{v}" for k, v in todo_types.items()))
 
+        # 界面进度条：当前课程待学活动进度
+        self._lesson_ctx = {"name": short(name, 22), "total": len(target), "done": 0, "idx": 0}
+        self._emit_progress(eng)
+
         done_after = 0
         for i, act in enumerate(target, 1):
             if self._stop(eng):
@@ -1359,6 +1575,8 @@ class QlteacherSite:
             aid = str(act.get("id"))
             title = act.get("title") or act.get("name") or aid
             typ = act_type(act)
+            self._lesson_ctx["idx"] = i
+            self._emit_progress(eng)
             eng._set_status(f"{short(name, 10)} · {short(title, 12)}")
             self._log(eng, "info", f"[{i}/{len(target)}] {TYPE_CN.get(typ, typ or '活动')}：{short(title, 52)}")
             try:
@@ -1372,6 +1590,8 @@ class QlteacherSite:
                 done_after += 1
                 self._log(eng, "success", f"[{i}/{len(target)}] 已完成：{short(title, 52)}")
                 self._mark_activity(eng, token, act, title)
+                self._lesson_ctx["done"] = done_after
+                self._emit_progress(eng)
             elif not self._stop(eng):
                 self._log(eng, "warn", f"[{i}/{len(target)}] 未完成：{short(title, 52)}（将在下一轮重试）")
 
@@ -1467,6 +1687,9 @@ class QlteacherSite:
         stalled = 0
         last_progress = time.time()
         last_replay = 0.0
+        last_ui_pct = -1
+        resume_checked = False
+        resume_sig = f"ql:{token}:{aid}"
 
         while not self._stop(eng):
             if eng.pause_event.is_set():
@@ -1516,6 +1739,30 @@ class QlteacherSite:
             vid = st.get("video") or None
             if st.get("hasVideo") and vid and _num(vid.get("d"), 0) > 0:
                 t = _num(vid.get("t"), 0)
+                # 断点续播：平台记录已学（手动学的也算）但播放器从更早位置开始时，跳到已学位置继续（只尝试一次）
+                if not resume_checked:
+                    resume_checked = True
+                    try:
+                        prev = max(_num(detail.get("duration"), 0), _num(activity_ext(detail).get("duration"), 0))
+                        vd = _num(vid.get("d"), 0)
+                        if prev > 45 and vd > prev + 10 and t < prev - 30:
+                            r = await eng._eval(page.main_frame, SEEK_TO_JS, {"pos": prev}, default=None)
+                            if isinstance(r, dict) and r.get("ok"):
+                                self._log(eng, "info", f"断点续播：平台记录已学 {fmt_duration(prev)}，已跳到该位置继续播放")
+                                await eng._sleep(0.6)
+                    except Exception:
+                        pass
+                # 界面进度条：活动内进度（当前视频位置 / 已学时长占要求学时比例取较大值）
+                try:
+                    vp = t / _num(vid.get("d"), 1) * 100.0
+                    learned = max(_num(detail.get("duration"), 0), _num(ext.get("duration"), 0))
+                    lr = (learned / study * 100.0) if study > 0 else 0.0
+                    p_ui = int(max(0.0, min(100.0, max(vp, lr))))
+                    if p_ui != last_ui_pct:
+                        last_ui_pct = p_ui
+                        self._emit_progress(eng, sub_pct=p_ui)
+                except Exception:
+                    pass
                 if vid.get("ended"):
                     # 视频播完但平台还没判定达标（常见于要求学时 > 视频时长）：每 30 秒尝试从头重播，继续累计学时
                     if now - last_replay >= 30.0:
@@ -1540,8 +1787,19 @@ class QlteacherSite:
                 d2 = await self._get_activity(eng, page, token, aid)
                 if d2 is not None:
                     detail = d2
+                    # 记录"已学多少学时"（断点）：突然关软件/断电/断网后下次能回显并续学（节流落盘）
+                    try:
+                        ext_now = activity_ext(detail)
+                        learned_now = max(_num(detail.get("duration"), 0), _num(ext_now.get("duration"), 0))
+                        if study > 0 and learned_now > 0:
+                            eng.store.set_partial("video", f"ql:{token}:{aid}",
+                                                  str(a.get("title") or act.get("title") or "视频"),
+                                                  learned_now, study)
+                    except Exception:
+                        pass
                     if activity_finished(detail, act):
                         dur = _num(detail.get("duration"), 0) or study
+                        self._emit_progress(eng, sub_pct=100.0)
                         self._log(eng, "success", f"视频学习已达标：{short(a.get('title') or act.get('title'), 40)}（{fmt_duration(dur)}）")
                         return True
                     if self._is_login_host(page.url or ""):
@@ -1552,6 +1810,13 @@ class QlteacherSite:
                         # 视频还没真正开始：重新驱动
                         await eng._eval(page.main_frame, VIDEO_DRIVE_JS, {"mute": mute, "rate": rate}, default=None)
                     if now - last_progress > 45:
+                        if not await _eng_network_ok(eng):
+                            # 断网导致视频停住：等网络恢复再继续，不重载、不计入"多次无进展"
+                            if not await _eng_wait_network(eng, "视频没有进展"):
+                                return False
+                            last_progress = time.time()
+                            last_t = -1.0
+                            continue
                         stalled += 1
                         last_progress = now
                         self._log(eng, "warn", f"视频 {int(45 * stalled)} 秒没有进展，重新加载活动页面…")
@@ -1670,9 +1935,23 @@ class QlteacherSite:
             if now - last_check >= 6.0:
                 last_check = now
                 d2 = await self._get_activity(eng, page, token, aid)
+                if d2 is None and not await _eng_network_ok(eng):
+                    # 断网：等待恢复后再核对，避免把"读不到进度"误当成页面卡住去重载/超时
+                    if not await _eng_wait_network(eng, "学习计时上报中断"):
+                        return False
+                    last_check = 0.0
+                    continue
                 if d2 is not None:
                     detail = d2
+                    try:
+                        cur_p = max(_num(detail.get("duration"), 0), _num(activity_ext(detail).get("duration"), 0))
+                        if study > 0 and cur_p > 0:
+                            eng.store.set_partial("video", f"ql:{token}:{aid}",
+                                                  str(act.get("title") or name), cur_p, study)
+                    except Exception:
+                        pass
                     if activity_finished(detail, act):
+                        self._emit_progress(eng, sub_pct=100.0)
                         self._log(eng, "success", f"{name}学习已达标（{fmt_duration(_num(detail.get('duration'), 0) or study)}）")
                         return True
                     cur = _num(detail.get("duration"), 0)
@@ -1681,6 +1960,8 @@ class QlteacherSite:
                     else:
                         stalled_s = 0.0
                     last_dur = max(last_dur, cur)
+                    if study > 0:
+                        self._emit_progress(eng, sub_pct=min(100.0, cur / study * 100.0))
                     if stalled_s >= 36:
                         reloads += 1
                         self._log(eng, "warn", "学习进度超过 30 秒未增长（页面可能暂停了计时），重新加载活动页面…")
@@ -1736,6 +2017,15 @@ class QlteacherSite:
             self._log(eng, "warn", f"测试「{title}」没有可解析的题目，需人工在页面完成，完成后程序自动继续…")
             return await self._wait_manual_done(eng, page, token, aid, act, title)
         self._log(eng, "info", f"测试「{title}」共 {len(qs)} 题")
+
+        # 题目/选项文字是平台资源路径（fastdfs）时先拉成文字，题库/AI 才能匹配（仅对没有 right 标记的题做）
+        if any(not (q.get("right") or []) for q in qs):
+            try:
+                got = await self._resolve_fastdfs_texts(eng, page, qs)
+                if got:
+                    self._log(eng, "info", f"已获取 {got} 条题目文字（平台题目资源）")
+            except Exception:
+                pass
 
         # 本地题库 / AI 兜底（按界面「答题来源」设置；AI 未配置或失败自动跳过）
         solved_pick = await self._solve_items(eng, [

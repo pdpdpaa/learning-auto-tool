@@ -7,22 +7,62 @@
 3. 按模块缺口选时长最长的视频，直接进入学习页，静音按 1.0x 只播放凑够学时所需的部分；
 4. 暂停上报 → 回到培训主页核对学时 → 实测校准“每学时需观看多久” → 继续直到 5 个模块全部认定。
 """
-import json
 import re
+import socket
 import threading
 import time
 import traceback
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from . import progress as progress_mod
-from .meta import Meta, Module, Course, Resource, course_by_id, load_meta
+from .meta import Meta, Course, Resource, course_by_id, load_meta
 from . import paths
 from . import state as state_mod
 
 # 平台视频插件每秒检测实际播放速率，超过 1.2x 会强制暂停并重置为 1x
 # （提示“系统检测到倍速播放，已自动暂停学习”），所以固定按 1.0x 正常速度播放。
 PLAY_RATE = 1.0
+
+# ---------- 断网检测（突然断网时等待恢复，而不是报错退出/跳过视频） ----------
+_NET_ERR_HINTS = (
+    "err_internet_disconnected", "err_name_not_resolved", "err_name_resolution_failed",
+    "err_connection", "err_network", "err_timed_out", "err_proxy", "err_address_unreachable",
+    "err_socket", "err_empty_response", "net::err", "getaddrinfo", "enotfound",
+    "econnrefused", "econnreset", "etimedout", "ehostunreach", "networkerror",
+    "failed to fetch", "socket hang up", "目标计算机积极拒绝",
+)
+
+
+def is_net_error(err) -> bool:
+    try:
+        s = str(err or "").lower()
+    except Exception:
+        return False
+    return any(h in s for h in _NET_ERR_HINTS)
+
+
+def network_online(url: str = "", timeout: float = 3.0) -> bool:
+    """能否联网：先探测目标网站，再探测公共 DNS / 百度（任一可连即在线）。"""
+    hosts = []
+    try:
+        h = urlparse(url or "").hostname
+        if h:
+            hosts += [(h, 443), (h, 80)]
+    except Exception:
+        pass
+    hosts += [("223.5.5.5", 443), ("119.29.29.29", 443), ("www.baidu.com", 443)]
+    for h, port in hosts:
+        try:
+            s = socket.create_connection((h, port), timeout=timeout)
+            try:
+                s.close()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            continue
+    return False
 
 # ============================================================
 # 注入 JS
@@ -309,6 +349,39 @@ class StudyEngine:
                 return True
             time.sleep(min(0.12, max(0.02, left)))
 
+    # ---------- 断网等待 ----------
+    def _net_ok(self) -> bool:
+        """当前是否能联网（探测异常时当作在线，交给正常流程重试）。"""
+        try:
+            url = getattr(getattr(self, "meta", None), "train_url", "") or ""
+            return network_online(url, 3.0)
+        except Exception:
+            return True
+
+    def _wait_net(self, why: str = "") -> bool:
+        """断网时停下来等网络恢复（不误报错退出、不把视频标成坏视频、不消耗重试次数）。
+        返回 False 表示期间被请求停止。"""
+        if self.stop_event.is_set():
+            return False
+        if self._net_ok():
+            return True
+        extra = f"（{shorten(str(why), 60)}）" if why else ""
+        self.log("warn", f"检测到网络已断开或平台暂时连不上{extra}，已暂停并等待网络恢复…（已学进度不会丢失）")
+        self._set_status("网络已断开 · 等待恢复")
+        t0 = time.time()
+        last_note = 0.0
+        while not self.stop_event.is_set():
+            if self._wait(2.5):
+                if self._net_ok():
+                    self.log("success", f"网络已恢复（断开约 {int(time.time() - t0)} 秒），自动继续学习")
+                    self._set_status("运行中")
+                    return True
+            elapsed = time.time() - t0
+            if elapsed - last_note >= 60:
+                last_note = elapsed
+                self.log("info", f"仍在等待网络恢复…（已等待 {int(elapsed)} 秒，已学进度已保存）")
+        return False
+
     # ---------- 基础 ----------
     @staticmethod
     def _eval(page, js: str, arg=None, default=None):
@@ -399,25 +472,38 @@ class StudyEngine:
         order = table.get(prefer) or table["自动选择"]
         errs = []
         profile = str(paths.profile_dir())
+        cleaned = False
         for ch, label in order:
-            kwargs = dict(
-                user_data_dir=profile,
-                headless=bool(self.settings.get("headless", False)),
-                no_viewport=True,
-                locale="zh-CN",
-                args=args,
-                ignore_default_args=["--enable-automation"],
-            )
-            if ch:
-                kwargs["channel"] = ch
-            try:
-                ctx = self._pw.chromium.launch_persistent_context(**kwargs)
-                ctx.add_init_script(HIDE_JS)
-                self._log_safe(f"已启动浏览器：{label}")
-                return ctx
-            except Exception as e:
-                errs.append(f"{label}: {shorten(str(e).splitlines()[0] if str(e) else repr(e), 110)}")
-                continue
+            while True:
+                kwargs = dict(
+                    user_data_dir=profile,
+                    headless=bool(self.settings.get("headless", False)),
+                    no_viewport=True,
+                    locale="zh-CN",
+                    args=args,
+                    ignore_default_args=["--enable-automation"],
+                )
+                if ch:
+                    kwargs["channel"] = ch
+                try:
+                    ctx = self._pw.chromium.launch_persistent_context(**kwargs)
+                    ctx.add_init_script(HIDE_JS)
+                    self._log_safe(f"已启动浏览器：{label}")
+                    return ctx
+                except Exception as e:
+                    msg = str(e).splitlines()[0] if str(e) else repr(e)
+                    errs.append(f"{label}: {shorten(msg, 110)}")
+                    low = msg.lower()
+                    # 四个模块共用同一浏览器资料目录：若被残留进程占用，清理后同一浏览器重试一次
+                    if not cleaned and any(k in low for k in ("profile", "singleton", "in use", "already", "process", "closed", "lock")):
+                        cleaned = True
+                        try:
+                            from ..browser import close_profile_browsers
+                            close_profile_browsers(paths.profile_dir())
+                        except Exception:
+                            pass
+                        continue
+                    break
         raise RuntimeError("浏览器启动失败（" + "；".join(errs) + "）。请确认已安装 Edge 或 Chrome。")
 
     def _log_safe(self, msg):
@@ -439,6 +525,8 @@ class StudyEngine:
             page.goto(self.meta.train_url, wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             self.log("warn", f"打开培训主页较慢：{shorten(str(e), 80)}")
+            if is_net_error(e):
+                self._wait_net(str(e))
 
     def _wait_for_login(self) -> bool:
         self._set_status("等待登录")
@@ -647,6 +735,8 @@ class StudyEngine:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             self.log("warn", f"打开学习页较慢：{shorten(str(e), 70)}")
+            if is_net_error(e) and not self._wait_net(str(e)):
+                return "stopped"
         self._wait(1.6)
         if self.stop_event.is_set():
             return "stopped"
@@ -781,6 +871,15 @@ class StudyEngine:
             now = time.time()
             if not st.get("has"):
                 if now - last_move > 22:
+                    if not self._net_ok():
+                        # 断网时页面/视频加载不出来：等网络恢复后重新判断，而不是判成"没有视频"跳过
+                        t_off = time.time()
+                        if not self._wait_net("视频加载失败"):
+                            return {"status": "stopped", "advance": advance, "last_t": last_t}
+                        wall0 += time.time() - t_off
+                        last_move = time.time()
+                        last_t = None
+                        continue
                     return {"status": "no_video", "advance": advance, "last_t": last_t}
                 try:
                     page.wait_for_timeout(500)
@@ -850,10 +949,33 @@ class StudyEngine:
                     self._eval(page, PLAY_JS, {"big": (not played_since_resume)}, default=None)
                     last_play_try = now
                 if now - last_move > 75:
+                    if not self._net_ok():
+                        # 断网：等网络恢复，不把视频标成坏视频、不消耗重试次数
+                        t_off = time.time()
+                        if not self._wait_net("视频播放中断"):
+                            self._pause_video(page)
+                            return {"status": "stopped", "advance": advance, "last_t": last_t}
+                        wall0 += time.time() - t_off
+                        last_t = None
+                        last_move = time.time()
+                        last_time = last_move
+                        last_play_try = 0.0
+                        continue
                     self._pause_video(page)
                     return {"status": "stalled", "advance": advance, "last_t": last_t}
             else:
                 if now - last_move > 80:
+                    if not self._net_ok():
+                        t_off = time.time()
+                        if not self._wait_net("视频播放中断"):
+                            self._pause_video(page)
+                            return {"status": "stopped", "advance": advance, "last_t": last_t}
+                        wall0 += time.time() - t_off
+                        last_t = None
+                        last_move = time.time()
+                        last_time = last_move
+                        last_play_try = 0.0
+                        continue
                     self._pause_video(page)
                     return {"status": "stalled", "advance": advance, "last_t": last_t}
 
@@ -872,7 +994,8 @@ class StudyEngine:
 
     # ---------- 主循环 ----------
     def _read_progress_retry(self, tries: int = 3):
-        for i in range(tries):
+        i = 0
+        while i < tries:
             if self.stop_event.is_set():
                 return None, "stopped"
             cmap, msg = self._read_progress()
@@ -880,8 +1003,14 @@ class StudyEngine:
                 return cmap, "ok"
             if msg in ("login", "stopped"):
                 return None, msg
-            if i < tries - 1:
-                self.log("warn", f"读取学习进度失败（{msg}），重试 {i + 1}/{tries - 1}…")
+            if not self._net_ok():
+                # 断网读不到进度：等网络恢复后重新读取，不计入失败次数（否则会误报"无法读取学习进度"）
+                if not self._wait_net("读取学习进度失败"):
+                    return None, "stopped"
+                continue
+            i += 1
+            if i < tries:
+                self.log("warn", f"读取学习进度失败（{msg}），重试 {i}/{tries - 1}…")
                 self._wait(2.0)
         return None, "timeout"
 
@@ -890,6 +1019,11 @@ class StudyEngine:
         if cmap is None:
             if msg == "login":
                 if not self._wait_for_login():
+                    return "stopped"
+                cmap, msg = self._read_progress_retry(3)
+            if cmap is None and not self._net_ok():
+                # 断网：等网络恢复再读一次，不误报"无法读取学习进度"
+                if not self._wait_net("无法读取学习进度"):
                     return "stopped"
                 cmap, msg = self._read_progress_retry(3)
             if cmap is None:
@@ -1038,8 +1172,6 @@ class StudyEngine:
                     if adv > 30:
                         used.append(res)
                     bad_res.add(res.resource_id)
-                    if adv > 0:
-                        continue
                     continue
                 used.append(res)
 
@@ -1068,6 +1200,11 @@ class StudyEngine:
                     continue
                 if msg == "stopped":
                     return "stopped"
+                if not self._net_ok():
+                    # 断网核对不到学时：等网络恢复再核对，不把已看内容当成"学时未增加"
+                    if not self._wait_net("核对学时失败"):
+                        return "stopped"
+                    continue
                 self.log("warn", "核对进度失败，稍后重试")
                 self._wait(2.0)
                 continue
@@ -1125,7 +1262,7 @@ class StudyEngine:
 
             if snap.complete:
                 self._emit(snap)
-                self.log("success", "★ 全部 10 学时已认定完成！")
+                self.log("success", f"全部 {snap.overall_cap:g} 学时已认定完成！")
                 self._set_status("已完成")
                 return "completed"
 
@@ -1166,18 +1303,26 @@ class StudyEngine:
                                     "w", encoding="utf-8")
         except Exception:
             self._log_fp = None
-        self.stop_event.clear()
-        self.pause_event.clear()
+        # 每次任务使用新的引擎；日志初始化期间收到的停止请求同样有效。
         result = "error"
-        self._set_status("正在启动浏览器…")
         try:
+            if self.stop_event.is_set():
+                result = "stopped"
+                return
+            self._set_status("正在启动浏览器…")
             m = self.meta
             self.log("info", f"专题：{m.train_title}（{m.short_name}）｜网址：{m.train_url}｜"
                              f"{len(m.modules)} 个模块 / {sum(len(x.resources) for x in m.modules)} 个视频 / 共 {m.total_cap:g} 学时")
             self.log("info", f"教师暑期研修自动学习助手启动（目标：{m.total_cap:g} 学时，按 {PLAY_RATE:g}x 正常速度静音播放，只观看凑够学时所需的部分）")
             with sync_playwright() as pw:
                 self._pw = pw
+                if self.stop_event.is_set():
+                    result = "stopped"
+                    return
                 self._context = self._launch()
+                if self.stop_event.is_set():
+                    result = "stopped"
+                    return
                 self._page = self._initial_page()
                 self._attach_page(self._page)
                 try:

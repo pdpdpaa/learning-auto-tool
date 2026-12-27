@@ -10,6 +10,7 @@
   python tools/selfcheck.py --module smartedu --url "https://basic.smartedu.cn/training/2026jjsqpx"
   python tools/selfcheck.py --module qlteacher --url "https://yxjc.qlteacher.com/project/cz2026/lesson/learn" --cdp-url http://127.0.0.1:9222
   python tools/selfcheck.py --static --module smartedu --url "https://basic.smartedu.cn/training/2026jjsqpx"
+  python tools/selfcheck.py --module dangjian --url "https://dywlxy.dtdjzx.gov.cn/online-class/class-detail?id=..."
 
 浏览器连接（三选一）：
   1) --cdp-url http://127.0.0.1:<端口>   （WorkBuddy 自己启动的带远程调试的 Edge/Chrome）
@@ -39,16 +40,18 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-MODULES = ("ylxue", "qlteacher", "smartedu")
+MODULES = ("ylxue", "qlteacher", "smartedu", "dangjian")
 MODULE_NAMES = {
     "ylxue": "公需课 / 专业课（ylxue 插件平台）",
     "qlteacher": "教师教育网（qlteacher）",
     "smartedu": "暑期研修（国家中小学智慧教育平台）",
+    "dangjian": "灯塔党建（灯塔-党建在线）",
 }
 DEFAULT_URLS = {
     "ylxue": "http://www.wfgyxx.cn/",
     "qlteacher": "https://yxjc.qlteacher.com/project/cz2026/lesson/learn",
     "smartedu": "https://basic.smartedu.cn/training/2026jjsqpx",
+    "dangjian": "https://dywlxy.dtdjzx.gov.cn/online-class/class-detail?id=3827054082162431247",
 }
 SFILE_HOSTS = ("https://s-file-1.ykt.cbern.com.cn", "https://s-file-2.ykt.cbern.com.cn")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -404,6 +407,8 @@ async def pick_page(ctx, module: str, url: str, rules: dict):
             return "smartedu.cn" in u and "coursedetail" not in u and "teachertraining" not in u
         if module == "qlteacher":
             return "qlteacher.com" in u and "/project/" in u and "/learning/" not in u
+        if module == "dangjian":
+            return "dtdjzx.gov.cn" in u and "login" not in u
         # ylxue：优先主站页面（非插件 iframe 子页）
         if target_host and target_host in u:
             return "plugservice" not in u
@@ -428,6 +433,20 @@ async def pick_page(ctx, module: str, url: str, rules: dict):
 # ---------------------------------------------------------------------------
 # 分模块检查（只读）
 # ---------------------------------------------------------------------------
+async def check_dangjian(page, res: Report):
+    """灯塔党建只读自检：确认已登录并停留在在线班级详情页。"""
+    url = page.url or ""
+    host = (urlparse(url).netloc or "").lower()
+    res.add("灯塔党建页面", "dtdjzx.gov.cn" in host, f"url={url}",
+            "请在浏览器里手动登录后停留在「在线班级详情」页再运行自检")
+    try:
+        title = await asyncio.wait_for(page.title(), timeout=5) or ""
+    except Exception:
+        title = ""
+    res.add("页面标题", bool(title), f"标题={title}", "若标题为空请确认已登录且班级网址有效")
+    res.add("进度目录", True, "数据/灯塔党建/", "进度与断点保存在 数据/灯塔党建/；换班级或换账号互不影响")
+
+
 async def check_ylxue(page, res: Report, rules: dict):
     frames = list(page.frames)
     frame_urls = [(getattr(f, "url", "") or "") for f in frames]
@@ -722,6 +741,8 @@ async def run_browser(args, root: Path, res: Report, rules: dict) -> int:
             await check_ylxue(page, res, rules)
         elif args.module == "qlteacher":
             await check_qlteacher(page, res, rules, args.url)
+        elif args.module == "dangjian":
+            await check_dangjian(page, res)
         else:
             static_info = check_smartedu_static(res, parse_smartedu_short(args.url) or parse_smartedu_short(page.url or ""))
             await check_smartedu(page, res, rules, static_info, args.url)
@@ -751,6 +772,11 @@ def run_static(args, root: Path, res: Report, rules: dict) -> int:
         res.add("项目编号解析", bool(pid), f"projectId={pid or '未解析到'}",
                 "请使用形如 https://yxjc.qlteacher.com/project/{项目编号}/lesson/learn 的网址")
         res.add("浏览器采集（登录后）", None, "静态模式未连接浏览器", "登录后不加 --static 再跑一次完整自检")
+    elif args.module == "dangjian":
+        host = (urlparse(args.url).netloc or "").lower()
+        res.add("网址格式", "dtdjzx.gov.cn" in host,
+                f"host={host}", "请填写灯塔-党建在线班级网址（如 https://dywlxy.dtdjzx.gov.cn/online-class/class-detail?id=...）")
+        res.add("浏览器采集（登录后）", None, "静态模式未连接浏览器", "登录后不加 --static 再跑一次完整自检")
     else:
         host = urlparse(args.url).netloc
         res.add("网址格式", bool(host and args.url.lower().startswith(("http://", "https://"))),
@@ -779,7 +805,8 @@ def write_report(res: Report, out_dir: Path):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="继续教育自动学习工具 · 登录后只读自检（不改代码）")
-    ap.add_argument("--module", choices=MODULES, default="", help="模块：ylxue / qlteacher / smartedu（默认读 数据/config.json）")
+    ap.add_argument("--module", choices=MODULES, default="",
+                    help="模块：" + " / ".join(MODULES) + "（默认读 数据/config.json）")
     ap.add_argument("--url", default="", help="当年学习入口网址（默认取配置或模块默认网址）")
     ap.add_argument("--cdp-url", default="", help="浏览器调试地址，如 http://127.0.0.1:9222")
     ap.add_argument("--port", type=int, default=0, help="浏览器调试端口（与 --cdp-url 二选一）")

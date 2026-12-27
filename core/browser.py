@@ -161,6 +161,13 @@ def ensure_browser(prefer: str = "自动选择",
     last_err = ""
     for attempt in range(2):
         last_err = ""
+        if attempt == 1:
+            # 上一次启动未成功：可能是同一资料目录被残留的自动化浏览器占用（四个模块现在共用该资料目录），
+            # 先清理占用该资料目录的残留进程再重试一次。
+            try:
+                close_profile_browsers(profile)
+            except Exception:
+                pass
         # 清理上次残留的端口文件，避免误读旧端口
         try:
             if marker.exists():
@@ -261,3 +268,70 @@ def close_browser_process(info: dict) -> None:
             )
     except Exception:
         pass
+
+
+def _kill_processes_matching(needle: str) -> int:
+    """结束命令行包含 needle 的进程（用于彻底关闭本程序的自动化浏览器）。
+    只匹配命令行里带本程序资料目录的进程，不会影响用户自己打开的浏览器。"""
+    if not needle or os.name != "nt":
+        return 0
+    ps = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        f"$needle = '{needle.replace(chr(39), chr(39) * 2)}';"
+        "$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and "
+        "$_.CommandLine -like ('*' + $needle + '*') };"
+        "$n = 0; foreach ($p in $procs) { try { Stop-Process -Id $p.ProcessId -Force "
+        "-ErrorAction SilentlyContinue; $n++ } catch {} }; Write-Output $n"
+    )
+    try:
+        import base64
+        enc = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+        exe = "powershell"
+        out = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-EncodedCommand", enc],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        lines = (out.stdout or b"").decode("utf-8", "ignore").strip().splitlines()
+        try:
+            return int(lines[-1].strip()) if lines else 0
+        except Exception:
+            return 0
+    except Exception:
+        return 0
+
+
+def close_profile_browsers(profile: Path | None = None) -> int:
+    """关闭所有正在使用本程序浏览器资料目录的自动化浏览器进程，返回结束的进程数。
+    切换账号前调用：避免旧浏览器实例还带着上一个账号的登录态被再次复用。"""
+    profiles = []
+    if profile is not None:
+        profiles.append(Path(profile))
+    try:
+        profiles.append(paths.profile_dir())
+    except Exception:
+        pass
+    try:
+        from .smartedu import paths as sm_paths
+        profiles.append(sm_paths.profile_dir())
+        # 旧版暑期研修单独使用的资料目录：升级后不再使用，但可能残留进程，一并清理
+        profiles.append(sm_paths.data_dir() / "浏览器资料")
+    except Exception:
+        pass
+    killed = 0
+    seen = set()
+    for prof in profiles:
+        try:
+            key = str(prof.resolve())
+        except Exception:
+            key = str(prof)
+        for needle in (key, key.replace("/", "\\")):
+            low = needle.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            killed += _kill_processes_matching(needle)
+    if killed:
+        time.sleep(1.2)
+    return killed
