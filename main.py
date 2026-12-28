@@ -19,14 +19,15 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
+import webbrowser
 from pathlib import Path
 from tkinter import messagebox, simpledialog
 
 import customtkinter as ctk
 
 from core import (APP_CONTACT, APP_DEV_NOTE, APP_DISCLAIMER, APP_EMAIL, APP_OPEN_SOURCE, APP_REPO_URL,
-                  APP_TITLE, APP_UPDATE_NOTICE, __version__, account as account_mod, bugreport, config, features, paths,
-                  rules as rules_mod, updater)
+                  APP_OPEN_SOURCE_ALT, APP_TITLE, APP_TOOL_URL, APP_UPDATE_NOTICE, __version__, account as account_mod,
+                  bugreport, config, features, paths, rules as rules_mod, updater)
 from core.engine import LearningEngine, fmt_duration
 from core.smartedu import discover as sm_discover
 from core.smartedu import paths as sm_paths
@@ -63,10 +64,29 @@ def font(size, weight="normal"):
     return ctk.CTkFont(family="Microsoft YaHei UI", size=size, weight=weight)
 
 
+def _wrap_to_parent(label, margin=36):
+    """Tk 事件用屏幕像素，CTk 的 wraplength 使用缩放前的逻辑宽度。"""
+    def fit(event):
+        if not isinstance(label.master, ctk.CTkFrame) and event.widget is not label.master:
+            return
+        width = max(60, int(label._reverse_widget_scaling(event.width)) - margin)
+        if label.cget("wraplength") != width:
+            label.configure(wraplength=width)
+
+    label.configure(justify="left")
+    label.master.bind("<Configure>", fit, add="+")
+
+
+def _screen_size(win):
+    scale = win._get_window_scaling()
+    return int(win.winfo_screenwidth() / scale), int(win.winfo_screenheight() / scale)
+
+
 # ============================================================
 # 文字复制：只有「日志里的文字、网址、邮箱」能复制（其余说明文字/标题/数字/提示一律不可复制、不变手型）
 # - 运行日志 / 说明文本框（tk.Text）、输入框（网址框等 tk.Entry / CTkEntry）：拖选 + Ctrl+C / Ctrl+A + 右键菜单
-# - 顶部「项目地址」「邮箱」单独的小标签：点一下只复制那一小段（在头部单独绑定，见 App._header_line）
+# - 顶部「项目地址」「workbuddy自动学习项目地址」「邮箱」单独的小标签：网址点一下用默认浏览器打开网页，
+#   邮箱点一下只复制邮箱本身（在头部单独绑定，见 App._header_line）
 # ============================================================
 def _copy_text(widget, text: str) -> bool:
     """把文字复制到剪贴板（空文本或失败返回 False）。"""
@@ -196,7 +216,7 @@ def make_text_selectable(top, notify=None):
     - 运行日志 / 说明文本框（tk.Text）→ 拖选 + Ctrl+C / Ctrl+A + 右键菜单（复制所选 / 复制全部 / 全选）；
     - 网址输入框等输入框（tk.Entry / CTkEntry）→ 拖选 + 右键菜单（含粘贴）；
     - 普通文字标签（说明小字、标题、统计数字、状态、提示等）一律不绑定、不变手型（不能复制）；
-      顶部「项目地址」「邮箱」两个小标签的点击复制在头部单独绑定（只复制网址/邮箱本身）。
+      顶部「项目地址」「workbuddy自动学习项目地址」「邮箱」小标签的点击行为在头部单独绑定（网址打开默认浏览器，邮箱复制邮箱本身）。
     """
     def _notify(txt):
         if notify is not None:
@@ -317,7 +337,8 @@ class _DialogWindow(ctk.CTkToplevel):
         self.withdraw()
         self.title(title)
         self.configure(fg_color=BG)
-        self.resizable(False, False)
+        self.resizable(True, True)
+        self._preferred_width = width
         self._parent = parent
         self._level = level if level in self.LEVEL_STYLE else "info"
         self._inputs = list(inputs or [])
@@ -340,14 +361,22 @@ class _DialogWindow(ctk.CTkToplevel):
         top.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(top, text=icon, width=30, height=30, corner_radius=15, fg_color=color,
                      text_color="#ffffff", font=font(15, "bold")).grid(row=0, column=0, padx=(0, 10))
-        ctk.CTkLabel(top, text=title, font=font(15, "bold"), text_color=TEXT, anchor="w",
-                     justify="left", wraplength=max(180, wrap - 52)).grid(row=0, column=1, sticky="w")
+        heading = ctk.CTkLabel(top, text=title, font=font(15, "bold"), text_color=TEXT, anchor="w",
+                               justify="left", wraplength=max(180, wrap - 52))
+        heading.grid(row=0, column=1, sticky="w")
+        _wrap_to_parent(heading, 48)
 
         row = 1
         if message:
-            ctk.CTkLabel(card, text=message, font=font(12), text_color="#cbd5e1", anchor="w",
-                         justify="left", wraplength=max(200, wrap)).grid(
-                row=row, column=0, sticky="ew", padx=18, pady=(8, 0))
+            card.grid_rowconfigure(row, weight=1)
+            msg = ctk.CTkScrollableFrame(card, fg_color=CARD, corner_radius=0, height=48, width=200)
+            msg.grid(row=row, column=0, sticky="nsew", padx=16, pady=(8, 0))
+            msg.grid_columnconfigure(0, weight=1)
+            body = ctk.CTkLabel(msg, text=message, font=font(12), text_color="#cbd5e1", anchor="w",
+                                justify="left", wraplength=max(200, wrap))
+            body.grid(row=0, column=0, sticky="ew")
+            _wrap_to_parent(body, 6)
+            msg.configure(height=min(250, max(48, int(body._reverse_widget_scaling(body.winfo_reqheight())) + 10)))
             row += 1
 
         for it in self._inputs:
@@ -388,8 +417,12 @@ class _DialogWindow(ctk.CTkToplevel):
     def _center(self):
         try:
             self.update_idletasks()
-            w = max(self.winfo_reqwidth(), 320)
-            h = max(self.winfo_reqheight(), 120)
+            scale = self._get_window_scaling()
+            sw, sh = _screen_size(self)
+            width = min(sw - 32, max(340, self._preferred_width, math.ceil(self.winfo_reqwidth() / scale)))
+            height = min(sh - 90, max(160, math.ceil(self.winfo_reqheight() / scale) + 8))
+            self.minsize(min(width, 360), min(height, 180 + 86 * len(self._inputs)))
+            w, h = round(width * scale), round(height * scale)
             pt = self._parent.winfo_toplevel() if self._parent is not None else None
             px = py = 0
             pw = ph = 0
@@ -404,7 +437,7 @@ class _DialogWindow(ctk.CTkToplevel):
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
             x = max(0, min(x, sw - w - 8))
             y = max(0, min(y, sh - h - 48))
-            self.geometry(f"{w}x{h}+{x}+{y}")
+            self.geometry(f"{width}x{height}+{x}+{y}")
         except Exception:
             pass
 
@@ -873,12 +906,12 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_DISCLAIMER} · {APP_TITLE} {__version__}")
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        win_w, win_h = min(1180, max(960, sw - 40)), min(820, max(620, sh - 116))
-        self.geometry(f"{win_w}x{win_h}+{max(0, (sw - win_w) // 2)}+10")
-        # 允许自由放大 / 缩小窗口，布局随窗口伸缩
+        sw, sh = _screen_size(self)
+        win_w, win_h = min(1180, max(560, sw - 40)), min(820, max(540, sh - 90))
+        x = max(0, (self.winfo_screenwidth() - round(win_w * self._get_window_scaling())) // 2)
+        self.geometry(f"{win_w}x{win_h}+{x}+10")
         self.resizable(True, True)
-        self.minsize(900, 620)
+        self.minsize(560, 540)
         self.configure(fg_color=BG)
 
         self.settings = config.load_settings()
@@ -998,11 +1031,13 @@ class App(ctk.CTk):
     # ============================================================
     # UI
     # ============================================================
-    def _header_line(self, parent, row, full_text, token, color, fnt, pady=(2, 0), on_copy=None):
-        """头部一行：说明文字（普通标签，不可复制、不变手型）＋ 末尾的网址/邮箱小标签（手型，点一下只复制它本身）。
+    def _header_line(self, parent, row, full_text, token, color, fnt, pady=(2, 0), on_click=None):
+        """头部一行：说明文字（普通标签，不可复制、不变手型）＋ 末尾的网址/邮箱小标签（手型）。
+        网址小标签点一下用默认浏览器打开网页，邮箱小标签点一下只复制邮箱本身。
         返回 (整行容器, 说明文字标签, 网址/邮箱标签)。"""
         line = ctk.CTkFrame(parent, fg_color="transparent")
-        line.grid(row=row, column=0, sticky="w", pady=pady)
+        line.grid(row=row, column=0, sticky="ew", pady=pady)
+        # 保持链接紧跟说明，按行的实际宽度预留其位置。
         full_text = str(full_text or "")
         token = str(token or "")
         idx = full_text.find(token) if token else -1
@@ -1011,11 +1046,24 @@ class App(ctk.CTk):
             lbl.pack(side="left")
             return line, lbl, None
         pre, post = full_text[:idx], full_text[idx + len(token):]
-        lbl = ctk.CTkLabel(line, text=pre, font=fnt, text_color=color, anchor="w")
+        lbl = ctk.CTkLabel(line, text=pre, font=fnt, text_color=color, anchor="w", justify="left", height=20)
         lbl.pack(side="left")
-        l_tok = ctk.CTkLabel(line, text=token, font=fnt, text_color=color, anchor="w", cursor="hand2")
-        l_tok.pack(side="left")
-        cb = on_copy or (lambda t=token: self._copy_text_part(t))
+        l_tok = ctk.CTkLabel(line, text=token, font=fnt, text_color=color, anchor="w", height=20, cursor="hand2")
+        l_tok.pack(side="left", anchor="s")
+
+        def fit(event):
+            available = event.width - l_tok.winfo_reqwidth()
+            width = max(80, int(lbl._reverse_widget_scaling(available)) - 6)
+            if lbl.cget("wraplength") != width:
+                lbl.configure(wraplength=width)
+
+        line.bind("<Configure>", fit, add="+")
+        if on_click is not None:
+            cb = on_click
+        elif "://" in token:
+            cb = lambda t=token: self._open_url(t)
+        else:
+            cb = lambda t=token: self._copy_text_part(t)
         l_tok.bind("<Button-1>", lambda _e, f=cb: f())
         if post:
             ctk.CTkLabel(line, text=post, font=fnt, text_color=color, anchor="w").pack(side="left")
@@ -1025,9 +1073,9 @@ class App(ctk.CTk):
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
-        # ---------- 顶部（左上角：仅用于学习交流 / 完全开源免费更新+项目地址 / 联系张老师 / 个人开发说明） ----------
+        # ---------- 顶部（左上角：仅用于学习交流 / 开源说明+项目地址 / workbuddy自动学习项目地址 / 联系张老师 / 个人开发说明） ----------
         # 左上角原来的蓝色 ▶ 图标已去掉，文字直接从最左侧开始（左移对齐）；
-        # 只有「项目地址」「邮箱」这几个小标签可以点一下复制（只复制网址/邮箱本身），其余说明文字不可复制
+        # 只有「项目地址」「workbuddy自动学习项目地址」「邮箱」这几个小标签可以点（网址打开默认浏览器，邮箱复制邮箱本身），其余说明文字不可复制
         header = ctk.CTkFrame(self, fg_color=BG, height=108)
         header.grid(row=0, column=0, sticky="ew", padx=22, pady=(14, 6))
         header.grid_columnconfigure(0, weight=1)
@@ -1037,25 +1085,31 @@ class App(ctk.CTk):
             .pack(side="left")
         ctk.CTkLabel(title_row, text=f"  {APP_TITLE} {__version__}", font=font(12), text_color=MUTED, anchor="w")\
             .pack(side="left", pady=(4, 0), padx=(6, 0))
-        # 第 2 行：开源说明（不可复制）+ 项目地址（手型，点一下复制网址）
+        # 第 2 行：开源说明（不可复制）+ 项目地址（手型，点一下用默认浏览器打开网页）
         self.open_row, self.lbl_open_source, self.lbl_open_url = self._header_line(
             header, 1, APP_OPEN_SOURCE, APP_REPO_URL, "#5eead4", font(12, "bold"),
-            pady=(2, 0), on_copy=self._copy_repo_url)
-        # 第 3 行：联系说明（不可复制）+ 邮箱（手型，点一下复制邮箱）
+            pady=(2, 0), on_click=lambda u=APP_REPO_URL: self._open_url(u))
+        # 第 3 行：workbuddy自动学习项目地址（手型，点一下用默认浏览器打开网页）
+        self.open_alt_row, self.lbl_open_alt, self.lbl_open_alt_url = self._header_line(
+            header, 2, APP_OPEN_SOURCE_ALT, APP_TOOL_URL, "#5eead4", font(12, "bold"),
+            pady=(2, 0), on_click=lambda u=APP_TOOL_URL: self._open_url(u))
+        # 第 4 行：联系说明（不可复制）+ 邮箱（手型，点一下复制邮箱）
         self.contact_row, self.lbl_contact, self.lbl_contact_email = self._header_line(
-            header, 2, APP_CONTACT, APP_EMAIL, "#cbd5e1", font(12), pady=(2, 0))
-        # 第 4 行：个人开发说明（不可复制）+ 邮箱（手型，点一下复制邮箱）
+            header, 3, APP_CONTACT, APP_EMAIL, "#cbd5e1", font(12), pady=(2, 0))
+        # 第 5 行：个人开发说明（不可复制）+ 邮箱（手型，点一下复制邮箱）
         # （原来的「基本功能 · 适配 v…」那一行已按要求删掉）
         self.dev_row, self.lbl_dev_note, self.lbl_dev_email = self._header_line(
-            header, 3, APP_DEV_NOTE, APP_EMAIL, "#fbbf24", font(11), pady=(1, 0))
+            header, 4, APP_DEV_NOTE, APP_EMAIL, "#fbbf24", font(11), pady=(1, 0))
 
-        # 右侧一组控件靠右固定：状态徽章自动变宽时只向左占用空白，账号/新账号/检查更新不会左右跳动
+        # 宽屏将状态放在账号按钮上方，窄屏将整组工具移到说明下方。
         right_box = ctk.CTkFrame(header, fg_color="transparent")
-        right_box.grid(row=0, column=1, rowspan=4, sticky="e", padx=(12, 0))
+        self._toolbar = right_box
+        right_box.grid_columnconfigure(0, weight=1)
+        right_box.grid(row=0, column=1, rowspan=5, sticky="e", padx=(12, 0))
         self.status_badge = ctk.CTkLabel(right_box, text="空闲", width=120, height=32, corner_radius=16,
                                          fg_color="#243044", text_color=TEXT, font=font(13, "bold"))
         self.status_badge.grid(row=0, column=0, padx=(0, 0))
-        self._status_font = None
+        self._status_limit = 360
 
         # 账号下拉：多个账号互不影响（每个号有自己的登录状态与学习进度），切换不删除任何数据；
         # 点开后每行后面带「✕」，点 ✕ 直接删掉该账号
@@ -1092,8 +1146,15 @@ class App(ctk.CTk):
         body = ctk.CTkFrame(self, fg_color=BG)
         body.grid(row=1, column=0, sticky="nsew", padx=22, pady=(0, 18))
         body.grid_rowconfigure(0, weight=1)
-        body.grid_columnconfigure(0, weight=5, minsize=400)
-        body.grid_columnconfigure(1, weight=6, minsize=420)
+        # uniform 避免日志的默认字符宽度和长课程名挤占任务面板。
+        body.grid_columnconfigure(0, weight=5, uniform="panes")
+        body.grid_columnconfigure(1, weight=6, uniform="panes")
+        self._body = body
+        self._layout_mode = None
+        self._pane_switch = ctk.CTkSegmentedButton(
+            body, values=["任务与设置", "学习进度", "运行日志"], height=30, font=font(12, "bold"),
+            command=self._select_pane)
+        self._pane_switch.set("任务与设置")
 
         # ===== 左：配置滚动区 =====
         left_wrap = ctk.CTkFrame(body, fg_color=BG)
@@ -1108,8 +1169,9 @@ class App(ctk.CTk):
         self._build_left(self.left)
 
         # 左下操作按钮（固定）
-        actions = ctk.CTkFrame(left_wrap, fg_color=BG)
-        actions.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        self._tasks = left_wrap
+        actions = self._actions = ctk.CTkFrame(body, fg_color=BG)
+        actions.grid(row=2, column=0, sticky="ew", padx=(0, 14), pady=(10, 0))
         actions.grid_columnconfigure(0, weight=1)
         actions.grid_columnconfigure(1, weight=0)
         actions.grid_columnconfigure(2, weight=0)
@@ -1128,8 +1190,8 @@ class App(ctk.CTk):
         self.btn_stop.grid(row=0, column=2)
 
         # ===== 右：统计 + 学习进度条 + 日志 =====
-        right = ctk.CTkFrame(body, fg_color=BG)
-        right.grid(row=0, column=1, sticky="nsew")
+        right = self._monitor = ctk.CTkFrame(body, fg_color=BG)
+        right.grid(row=0, column=1, rowspan=3, sticky="nsew")
         right.grid_rowconfigure(2, weight=1)
         right.grid_columnconfigure(0, weight=1)
 
@@ -1170,6 +1232,7 @@ class App(ctk.CTk):
 
         log_card = ctk.CTkFrame(right, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
         log_card.grid(row=2, column=0, sticky="nsew")
+        self._stats, self._progress_card, self._log_card = stats, prog_card, log_card
         log_card.grid_rowconfigure(1, weight=1)
         log_card.grid_columnconfigure(0, weight=1)
 
@@ -1199,12 +1262,77 @@ class App(ctk.CTk):
         self.log_text.tag_configure("success", foreground="#4ade80")
         self.log_text.tag_configure("warn", foreground="#fbbf24")
         self.log_text.tag_configure("error", foreground="#f87171")
+        _wrap_to_parent(self.study_note)
+        body.bind("<Configure>", self._resize_layout, add="+")
+        self._monitor.bind("<Configure>", self._fit_stats, add="+")
 
         self._append_log("info", f"欢迎使用 {APP_TITLE} {__version__}（{APP_DISCLAIMER}）。当前适配版本 v{updater.current_version()}。确认网址后点「开始学习」→ 在弹出的浏览器里手动登录 → 自动进学习中心扫描并学习。")
         self._append_log("info", APP_UPDATE_NOTICE)
         self._append_log("info", "四个独立模块在「使用模块」下拉选择：公需课/专业课（ylxue 插件平台）、教师教育网（qlteacher）、暑期研修（国家中小学智慧教育平台）、灯塔党建（灯塔-党建在线）。")
         self._append_log("info", "右上角「账号」下拉可切换/新建账号：每个账号有自己的登录状态与学习进度，换号不会删除原账号的任何数据（右键下拉可重命名/删除非默认账号）。")
         self._append_log("info", "程序不内置浏览器内核，复用本机 Chrome / Edge；运行日志自动保存到 数据/logs/学习日志_日期_时间.txt。")
+
+    def _resize_layout(self, event):
+        width = int(self._body._reverse_widget_scaling(event.width))
+        if width < 100:
+            return
+        # 主体与头部各按自身所需空间切换，不重建控件或重置任务。
+        single = width < 860
+        toolbar = "side" if width >= 980 else "inline" if width >= 680 else "stack"
+        limit = 362 if toolbar == "side" else width - (370 if toolbar == "inline" else 8)
+        if self._status_limit != limit:
+            self._status_limit = limit
+            self._fit_status(self.status_badge.cget("text"))
+        if self._layout_mode == (single, toolbar):
+            return
+        self._layout_mode = (single, toolbar)
+        side = toolbar == "side"
+        self._toolbar.grid(row=0 if side else 5, column=int(side), rowspan=5 if side else 1,
+                           sticky="e" if side else "ew", padx=(12 if side else 0, 0), pady=(0 if side else 6, 0))
+        inline = toolbar == "inline"
+        self.status_badge.grid(row=0, column=0, columnspan=1 if inline else 4,
+                               sticky="w" if inline else "e" if side else "ew", pady=(0, 0 if inline else 6))
+        for col, widget in enumerate((self.opt_account, self.btn_account, self.btn_update), 1):
+            widget.grid(row=0 if inline else 1, column=col, padx=(8, 0))
+        self._body.grid_rowconfigure(0, weight=0 if single else 1)
+        self._body.grid_rowconfigure(1, weight=1 if single else 0)
+        if single:
+            self._pane_switch.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+            self._actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=0, pady=(6, 0))
+            self._select_pane(self._pane_switch.get())
+        else:
+            self._pane_switch.grid_remove()
+            for card in (self._stats, self._progress_card, self._log_card):
+                card.grid()
+            self._tasks.grid(row=0, column=0, columnspan=1, sticky="nsew", padx=(0, 14))
+            self._monitor.grid(row=0, column=1, columnspan=1, rowspan=3, sticky="nsew")
+            self._actions.grid(row=2, column=0, columnspan=1, sticky="ew", padx=(0, 14), pady=(10, 0))
+
+    def _select_pane(self, name):
+        show, hide = self._tasks, self._monitor
+        if name != "任务与设置":
+            show, hide = hide, show
+            if name == "运行日志":
+                self._stats.grid_remove()
+                self._progress_card.grid_remove()
+                self._log_card.grid()
+            else:
+                self._log_card.grid_remove()
+                self._stats.grid()
+                self._progress_card.grid()
+        hide.grid_remove()
+        show.grid(row=1, column=0, columnspan=2, rowspan=1, sticky="nsew", padx=0)
+
+    def _fit_stats(self, event):
+        width = self._monitor._reverse_widget_scaling(event.width)
+        small = width < 520 or self.winfo_height() / self._get_window_scaling() < 600
+        for title, value in self.stat_cells:
+            size = 19 if small else 26
+            if value.cget("font").cget("size") != size:
+                value.cget("font").configure(size=size)
+            pad = 7 if small else 12
+            title.pack_configure(padx=pad, pady=(4 if small else 9, 0))
+            value.pack_configure(padx=pad, pady=(0, 4 if small else 9))
 
     def _build_left(self, parent):
         # ---------- 学习任务 ----------
@@ -1220,7 +1348,7 @@ class App(ctk.CTk):
                                             dropdown_fg_color=CARD_2, command=self._on_module_change)
         self.opt_module.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=5)
 
-        # 常用网站下拉：内置常用平台（数据/rules.json → ylxue.sites，可自行追加）+ 各模块用过的网址（自动记住，可下拉切换）
+        # 常用网站下拉：内置常用网站（数据/rules.json → <模块>.sites，可自行追加/改名/删除）+ 各模块用过的网址（自动记住，可下拉切换）
         self.site_frame = ctk.CTkFrame(c1, fg_color="transparent")
         self.site_frame.grid(row=2, column=0, columnspan=2, sticky="ew")
         self.site_frame.grid_columnconfigure(1, weight=1)
@@ -1276,9 +1404,9 @@ class App(ctk.CTk):
                                           dropdown_fg_color=CARD_2)
         self.opt_mode.grid(row=0, column=1, sticky="ew", padx=(0, 16), pady=(4, 6))
         self.opt_mode.set(MODE_NORMAL)
-        ctk.CTkLabel(self.mode_frame, text="正常模式按时间原速学完；极速模式直接跳到视频结尾，网站记为完成才生效，否则自动回退。",
-                     font=font(11), text_color="#7b8ca4", justify="left", anchor="w", wraplength=370)\
-            .grid(row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 4))
+        mode_hint = ctk.CTkLabel(self.mode_frame, text="正常模式按时间原速学完；极速模式直接跳到视频结尾，网站记为完成才生效，否则自动回退。",
+                                 font=font(11), text_color="#7b8ca4", justify="left", anchor="w", wraplength=370)
+        mode_hint.grid(row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 4))
 
         # 考试处理直接展示，不再折叠隐藏（仅公需课/专业课 + 教师教育网有考试；暑期研修、灯塔党建没有考试 → 隐藏）
         self.exam_frame = ctk.CTkFrame(c2, fg_color="transparent")
@@ -1291,9 +1419,20 @@ class App(ctk.CTk):
                                           dropdown_fg_color=CARD_2)
         self.opt_exam.grid(row=0, column=1, sticky="ew", padx=(0, 16), pady=(4, 6))
 
-        ctk.CTkLabel(c2, text="设置按模块自动生效；点「开始学习」后在弹出的浏览器里手动登录。",
-                     font=font(11), text_color="#7b8ca4", justify="left", anchor="w", wraplength=390)\
-            .grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(6, 10))
+        settings_hint = ctk.CTkLabel(c2, text="设置按模块自动生效；点「开始学习」后在弹出的浏览器里手动登录。",
+                                     font=font(11), text_color="#7b8ca4", justify="left", anchor="w", wraplength=390)
+        settings_hint.grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(6, 10))
+
+        for label in (self.url_label, self.url_hint, mode_hint, settings_hint):
+            _wrap_to_parent(label)
+        for option in (self.opt_module, self.opt_site, self.opt_mode, self.opt_exam, self.opt_account):
+            # CTkOptionMenu 不提供 wraplength；只设置内层 Tk 标签，不改选项或回调值。
+            def wrap_option(event, menu=option):
+                available = event.width - int(menu._apply_widget_scaling(51))
+                if available >= 60:
+                    menu._text_label.configure(wraplength=available, justify="left")
+            tk.Misc.bind(option, "<Configure>", wrap_option, add="+")
+        self.opt_account._text_label.configure(wraplength=int(self.opt_account._apply_widget_scaling(84)))
 
     # ---------- 常用网站（网址下拉：内置常用平台 + 用过的网址历史） ----------
     @staticmethod
@@ -1329,20 +1468,21 @@ class App(ctk.CTk):
                 return cand
             i += 1
 
-    def _builtin_sites_raw(self) -> list:
-        """内置常用平台原始清单（数据/rules.json → ylxue.sites）：[{"name","url"}]，不受用户修改/隐藏影响。"""
+    def _builtin_sites_raw(self, mod: str = "ylxue") -> list:
+        """内置常用网站原始清单（数据/rules.json → <模块>.sites）：[{"name","url"}]，不受用户修改/隐藏影响。
+        公需课/专业课=昌邑、坊子；教师教育网=初中（cz2026）、小学（xx2026）。"""
         try:
-            return [{"name": str(n), "url": str(u)} for n, u in rules_mod.ylxue_sites()]
+            return [{"name": str(n), "url": str(u)} for n, u in rules_mod.builtin_sites(mod)]
         except Exception:
             return []
 
-    def _site_url_map(self) -> dict:
-        """当前展示的内置常用平台 {显示名: 网址}：已应用用户的修改（覆盖名称/网址）与隐藏（删除）设置。"""
+    def _site_url_map(self, mod: str = "ylxue") -> dict:
+        """当前展示的内置常用网站 {显示名: 网址}：已应用用户的修改（覆盖名称/网址）与隐藏（删除）设置。"""
         st = getattr(self, "settings", None) or {}
-        hidden = (st.get("site_hidden") or {}).get("ylxue") or []
-        ovs = (st.get("site_overrides") or {}).get("ylxue") or []
+        hidden = (st.get("site_hidden") or {}).get(mod) or []
+        ovs = (st.get("site_overrides") or {}).get(mod) or []
         out = {}
-        for it in self._builtin_sites_raw():
+        for it in self._builtin_sites_raw(mod):
             if any(self._same_site_url(it["url"], h) for h in hidden):
                 continue
             name, url = it["name"], it["url"]
@@ -1355,12 +1495,10 @@ class App(ctk.CTk):
         return out
 
     def _builtin_match(self, mod, url):
-        """url 若对应某个内置常用平台（含被用户改过网址的），返回原始内置 {"name","url"}；否则 None。"""
-        if mod != "ylxue":
-            return None
+        """url 若对应某个内置常用网站（含被用户改过网址的），返回原始内置 {"name","url"}；否则 None。"""
         st = getattr(self, "settings", None) or {}
         ovs = (st.get("site_overrides") or {}).get(mod) or []
-        for it in self._builtin_sites_raw():
+        for it in self._builtin_sites_raw(mod):
             if self._same_site_url(it["url"], url):
                 return it
             for ov in ovs:
@@ -1372,7 +1510,7 @@ class App(ctk.CTk):
     def _site_choice_map(self, mod=None, cur_url=None) -> dict:
         """当前模块的下拉选项（有序）：{显示名: 网址}。
 
-        顺序：① 公需课/专业课内置常用平台（昌邑、坊子…，来自 rules.json）→
+        顺序：① 本模块的内置常用网站（公需课/专业课=昌邑、坊子…；教师教育网=初中、小学；来自 rules.json）→
         ② 自己添加的常用网站（下行「＋ 添加常用网站…」/右键添加，存在 settings["custom_sites"]）→
         ③ 本模块用过的网址（最近在前，自动记录）→ ④ 网址框里当前这个网址（还没用过也先显示出来）→
         ⑤ 末尾固定一个「＋ 添加常用网站…」入口（值为 SITE_ADD_VALUE，选中它会弹窗让你自己加）。
@@ -1382,9 +1520,8 @@ class App(ctk.CTk):
         try:
             mod = mod or self._current_module()
             out = {}
-            if mod == "ylxue":
-                for name, url in self._site_url_map().items():
-                    out[name] = url
+            for name, url in self._site_url_map(mod).items():
+                out[name] = url
             # 自己添加的常用网站
             custom = (getattr(self, "settings", None) or {}).get("custom_sites") or {}
             for it in (config.normalize_custom_sites(custom).get(mod) or []):
@@ -1524,11 +1661,10 @@ class App(ctk.CTk):
         hit = next((it for it in lst if self._same_site_url(it.get("url"), url)), None)
         if hit is not None:
             hit["name"] = name          # 已添加过同一网址 → 只更新名字
-        elif not (mod == "ylxue" and any(self._same_site_url(url, u) for u in self._site_url_map().values())):
+        elif not any(self._same_site_url(url, u) for u in self._site_url_map(mod).values()):
             # 名称与内置/已添加的重名时加序号，避免下拉里分不清
             names = {it.get("name") for it in lst}
-            if mod == "ylxue":
-                names |= set(self._site_url_map().keys())
+            names |= set(self._site_url_map(mod).keys())
             lst.append({"name": self._unique_site_name(name, names, 24), "url": url})
         if lst:
             sites[mod] = lst[:config.MAX_CUSTOM_SITES]
@@ -1662,7 +1798,7 @@ class App(ctk.CTk):
             return False
         self.settings = st
         dft = config.module_default_url(mod)
-        hidden_now = ((st.get("site_hidden") or {}).get(mod) or []) if mod == "ylxue" else []
+        hidden_now = ((st.get("site_hidden") or {}).get(mod) or []) if self._builtin_sites_raw(mod) else []
         # 默认网址就是刚删掉的网站 / 默认平台本身已被隐藏（删的是改过网址的内置项）→ 改选下拉里第一个还能用的网站
         if self._same_site_url(dft, cur) or any(self._same_site_url(dft, h) for h in hidden_now):
             opts = [u for k, u in self._site_choice_map(mod=mod, cur_url="").items() if u != SITE_ADD_VALUE]
@@ -1733,14 +1869,13 @@ class App(ctk.CTk):
         hit_custom = next((it for it in lst if self._same_site_url(it.get("url"), old_url)), None)
         # 名称与其它常用网站重名时自动加序号，避免下拉里分不清
         taken = {it.get("name") for it in lst if it is not hit_custom}
-        if mod == "ylxue":
-            bmap = self._site_url_map()
-            if raw is not None:
-                # 内置项改名：不能和其它内置平台重名（自身原名不算占用）
-                self_name = next((k for k, v in bmap.items() if self._same_site_url(v, old_url)), "")
-                taken |= {k for k in bmap.keys() if k != self_name}
-            else:
-                taken |= set(bmap.keys())
+        bmap = self._site_url_map(mod)
+        if raw is not None:
+            # 内置项改名：不能和其它内置网站重名（自身原名不算占用）
+            self_name = next((k for k, v in bmap.items() if self._same_site_url(v, old_url)), "")
+            taken |= {k for k in bmap.keys() if k != self_name}
+        else:
+            taken |= set(bmap.keys())
         name = self._unique_site_name(name, taken, 24)
         if hit_custom is not None:
             hit_custom["name"] = name
@@ -1845,7 +1980,7 @@ class App(ctk.CTk):
             self._update_stat_tiles(key)
         except Exception:
             pass
-        # 常用网站下拉：所有模块都显示（公需课/专业课=内置常用平台+用过的网站；其他模块=用过的网址）
+        # 常用网站下拉：所有模块都显示（公需课/专业课=昌邑/坊子等内置；教师教育网=初中/小学内置；其余=用过的网址）
         # 学习模式 仅公需课/专业课显示；考试处理 仅公需课/专业课 + 教师教育网显示（暑期研修、灯塔党建没有考试，隐藏）
         try:
             self.site_frame.grid()
@@ -1861,8 +1996,10 @@ class App(ctk.CTk):
         except Exception:
             pass
         if key == "qlteacher":
-            self.url_label.configure(text="教师教育网课程页网址（粘贴「我的课程」页完整网址）")
-            self.url_hint.configure(text="示例：https://yxjc.qlteacher.com/project/cz2026/lesson/learn（项目编号从地址栏复制）。")
+            self.url_label.configure(text="教师教育网课程页网址（上方「常用网站」可选初中 / 小学）")
+            self.url_hint.configure(text="默认已内置：初中 https://yxjc.qlteacher.com/project/cz2026/lesson/learn 、"
+                                         "小学 https://yxjc.qlteacher.com/project/xx2026/lesson/learn，"
+                                         "可在上方「常用网站」下拉直接切换；换年份把「我的课程」页地址栏网址粘贴到这里。")
             self.btn_detect.configure(state="disabled")
             self.btn_detect.grid_remove()
         elif key == "smartedu":
@@ -2429,7 +2566,36 @@ class App(ctk.CTk):
     # ============================================================
     # 检查更新 / 更新包
     # ============================================================
+    def _open_url(self, url: str):
+        """点头部「项目地址」网址小标签：用系统默认浏览器打开该网页（失败时退回复制网址并提示）。"""
+        url = str(url or "").strip()
+        if not url:
+            return False
+        opened = False
+        try:
+            opened = bool(webbrowser.open(url, new=2))
+        except Exception:
+            opened = False
+        if not opened and hasattr(os, "startfile"):
+            try:
+                os.startfile(url)
+                opened = True
+            except Exception:
+                opened = False
+        if opened:
+            try:
+                self._append_log("info", f"已在默认浏览器打开网址：{url}")
+            except Exception:
+                pass
+            self._flash_status("已打开网页", "info")
+        elif _copy_text(self, url):
+            self._flash_status("打开网页失败，网址已复制到剪贴板", "warn")
+        else:
+            self._flash_status("打开网页失败，请手动访问网址", "warn")
+        return opened
+
     def _copy_repo_url(self):
+        """复制项目地址到剪贴板（保留兼容；界面上的网址标签点击已改为打开网页）。"""
         try:
             self.clipboard_clear()
             self.clipboard_append(APP_REPO_URL)
@@ -2669,6 +2835,12 @@ class App(ctk.CTk):
             pass
 
     def _handle_status(self, text):
+        # 引擎因平台冲突主动暂停时，与手动暂停共用同一个继续按钮。
+        if (text == "已暂停" and self.running and not self._stop_requested
+                and not self.paused and getattr(self.engine, "pause_event", None) is not None
+                and self.engine.pause_event.is_set()):
+            self.paused = True
+            self.btn_pause.configure(text="继续")
         color = "info"
         if text in ("已完成",):
             color = "success"
@@ -2742,20 +2914,13 @@ class App(ctk.CTk):
             "muted": ("#243044", "#cbd5e1"),
         }
         bg, fg = colors.get(tone, colors["muted"])
-        text = str(text)
-        try:
-            # 短状态保持 120 宽胶囊；状态文字较长（如「学习中 · 已认定 12.50/30 学时」）自动加宽，不再被裁掉
-            if self._status_font is None:
-                from tkinter import font as tkfont
-                self._status_font = tkfont.Font(root=self, family="Microsoft YaHei UI", size=-13, weight="bold")
-            need = int(self._status_font.measure(text)) + 32
-            width = 120 if need <= 120 else min(need, 460)
-            self.status_badge.configure(text=text, fg_color=bg, text_color=fg, width=width)
-        except Exception:
-            try:
-                self.status_badge.configure(text=text, fg_color=bg, text_color=fg)
-            except Exception:
-                pass
+        self._fit_status(str(text), fg_color=bg, text_color=fg)
+
+    def _fit_status(self, text, **colors):
+        badge = self.status_badge
+        need = badge.cget("font").measure(text) + 38
+        width = min(self._status_limit, max(120, need))
+        badge.configure(text=text, width=width, wraplength=width - 36, **colors)
 
     def _flash_status(self, text, tone="info", ms=1600):
         """短暂浮层提示（复制成功等）：不动顶部状态徽章（空闲/运行中/已完成…保持原样），
